@@ -1,33 +1,58 @@
 # 更新日志
-所有版本的重要变化都记录在此文件中。
-格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
-本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+每条的写法：一件事一条，先说结果，再说机制；超长内容拆行不堆在一句里。
+
+## [1.1.9.2] - 2026-12-23
+
+### 新增
+
+- 更新包下载改由前台服务 `UpdateDownloadService` 承载
+  - 常驻进度通知：`19% · 12.4 MB / 64.5 MB`
+  - 切后台、退出设置页都不再中断
+  - 完成与失败在同一通知位改写文案，点击直达「软件更新」页
+- 模块卡片支持 `module.prop` 的 `banner=` 封面
+  - 卡片顶部 104dp 圆角横幅 + 下沿渐变遮罩
+  - 三级回退读取（缓存 → 直读 → shell 取回），并落盘缓存
+- WebUI 改用 `https://lin.webui/` 虚拟域
+  - 由 `WebViewAssetLoader` 按请求流式读取 `webroot`，零复制零落地
+  - 内容指纹未变时跳过重复复制
+
+### 变更
+
+- 模块 description 不再截断为 3 行，改为 13sp / 行高 19sp 自然换行
+
+### 修复
+
+- UserService：`createPackageContextAsUser` 之前先回填 `mBoundApplication.appInfo`
+  - 此前该字段为 null，平台 Context 构造必然 NPE，只能退到手动构造
+- UserService：`Application.attach` 后补 `LoadedApk.mApplication`
+  - 修复 `Application.onCreate` 每轮抛 `getApplicationContext(...) must not be null`
+  - AutoJS 等应用因此不再每 30 秒重建一次用户服务
+- `Application.onCreate` 失败日志改打完整 cause 链与现场探针，不再只有 message 为 null 的外层异常
 
 ## [1.1.9.1] - 2026-12-20
+
 ### 兼容性
-- `applicationId` 回退至 `moe.shizuku.privileged.api`：1.1.9 的 `lin.core` 迁移会让旧版无法覆盖安装，本版先保证 1.1.7 / 1.1.8 用户能平滑升级
+
+- `applicationId` 回退至 `moe.shizuku.privileged.api`
+  - 1.1.9 的 `lin.core` 迁移会让旧版无法覆盖安装，本版先保证 1.1.7 / 1.1.8 用户能平滑升级
 
 ### 功能与体验
+
 - UI 重绘收口：图标去重、卡片圆角与间距、动效节奏统一
 
 ### 修复
+
 - ADB / Shell 脚本链路修复
 
 ## [1.1.9] - 2026-12-19
+
 ### 功能与体验
+
 - 项目更名 LinCore，`applicationId` 迁至 `lin.core`
 - 新增数据迁移导出 `MigrationExport`，用于跨包名搬运配置与模块数据
-
-## [1.1.9.2] - 2026-12-23
-### 功能与体验
-- 更新包下载改由前台服务 `UpdateDownloadService` 承载：常驻进度通知（`19% · 12.4 MB / 64.5 MB`），切后台/退出设置页不断连；完成与失败在同一通知位改写文案，点击直达「软件更新」页
-- 模块卡片支持 `module.prop` 的 `banner=`：卡片顶部 104dp 圆角横幅 + 下沿渐变遮罩，三级回退读取并落盘缓存；模块 description 不再截断为 3 行
-- WebUI 改用 `https://lin.webui/` 虚拟域 + `WebViewAssetLoader` 按请求流式读 `/data/adb/modules/<id>/webroot`，指纹命中即跳过重复复制，避免 file:// 页面白闪与主题回退
-
-### 修复
-- Shizuku UserService：`createPackageContextAsUser` 之前先回填 `mBoundApplication.appInfo`，平台 Context 构造不再必然 NPE
-- Shizuku UserService：`Application.attach` 后回填 `LoadedApk.mApplication`，修复 `Application.onCreate` 每轮抛 `getApplicationContext(...) must not be null` 导致的应用初始化不完整与用户服务反复重建
-- `Application.onCreate` 失败日志改打完整 cause 链与现场探针（`resources` / `appInfo.uid`），不再只有一行 message 为 null 的 `InvocationTargetException`
 
 ## [1.1.7] - 2026-12-02
 ### 安全加固
