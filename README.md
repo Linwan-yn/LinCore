@@ -21,16 +21,15 @@
 | :--- | :--- | :---: |
 | **v1.1.9.2** 最新 | 2026-12-23 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.2/LinCore-1.1.9.2-20261223.apk) |
 | v1.1.9.1 | 2026-12-20 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.1/LinCore-1.1.9.1-20261220.apk) |
+| v1.1.8 | 2026-12-17 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.8) |
 
 从 `v1.1.7` / `v1.1.8` 升级的用户请装 **v1.1.9.1**，可直接覆盖，见下方[升级与包名](#升级与包名)。
 
 <details>
-<summary>历史版本（v1.1.9 及以前）</summary>
+<summary>更早版本（v1.1.7 及以前）</summary>
 
 | 版本 | 日期 | 安装包 |
 | :--- | :--- | :---: |
-| v1.1.9 · 试验 | 2026-12-19 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9/LinCore-1.1.9-20261219.apk) |
-| v1.1.8 | 2026-12-17 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.8) |
 | v1.1.7 | 2026-12-07 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.7) |
 | v1.1.6 | 2026-12-01 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.6) |
 | v1.1.5 | 2026-11-19 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.5) |
@@ -60,7 +59,6 @@
 - `v1.1.9.2` —— 包名 `lin.core`，等于另一个应用，需单独安装
   - 数据迁移尚未完成：旧版的配置、授权、模块搬不过去，装完是全新状态
   - 想换包名又不想丢配置，建议先继续用 v1.1.9.1，等迁移做完
-- `v1.1.9` —— 只做了改名和导出，导入与回滚都没完成，属方向未定的试验版本，**不建议安装**
 
 ## 安装
 
@@ -81,12 +79,6 @@
 
 - `applicationId` 回退至 `moe.shizuku.privileged.api`，保证旧版可直接覆盖升级
 - UI 重绘收口，ADB / Shell 脚本链路修复
-
-### v1.1.9 — 2026-12-19（试验版本）
-
-- 项目更名 LinCore，`applicationId` 迁至 `lin.core`
-- 只完成导出侧 `MigrationExport`，导入与回滚未做，迁移链路不通
-- 方向未确认，已被 v1.1.9.1 取代，不建议安装
 
 完整的逐版本明细见 [CHANGELOG.md](CHANGELOG.md)。
 
