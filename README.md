@@ -20,7 +20,7 @@
 | 版本 | 日期 | 安装包 |
 | :--- | :--- | :---: |
 | **v1.1.9.2** 最新 | 2026-12-23 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.2/LinCore-1.1.9.2-20261223.apk) |
-| v1.1.9.1 | 2026-12-20 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.1/LinCore-1.1.9.1-20261220.apk) |
+| v1.1.9.1 | 2026-12-20 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.9.1) |
 | v1.1.8 | 2026-12-17 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.8) |
 
 从 `v1.1.7` / `v1.1.8` 升级的用户请装 **v1.1.9.1**，可直接覆盖，见下方[升级与包名](#升级与包名)。
@@ -85,7 +85,8 @@
 ## 源码与构建
 
 - 源码在 `main` 分支，可直接克隆；构建步骤见 [BUILD.md](BUILD.md)
-- 每个版本的 APK 同时归档在 `release/` 目录，便于与源码比对
+- `release/` 目录归档 1.1.9.2 起的 APK，便于与源码比对
+- 1.1.9.1 及更早的安装包与更新日志在归档仓 [Lin-Shizuku](https://github.com/Linwan-yn/Lin-Shizuku)
 - 仓库不附带签名私钥，自行构建请使用自己的 keystore
 
 ## 说明
