@@ -3,6 +3,21 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.9.1] - 2026-12-20
+### 兼容性
+- `applicationId` 回退至 `moe.shizuku.privileged.api`：1.1.9 的 `lin.core` 迁移会让旧版无法覆盖安装，本版先保证 1.1.7 / 1.1.8 用户能平滑升级
+
+### 功能与体验
+- UI 重绘收口：图标去重、卡片圆角与间距、动效节奏统一
+
+### 修复
+- ADB / Shell 脚本链路修复
+
+## [1.1.9] - 2026-12-19
+### 功能与体验
+- 项目更名 LinCore，`applicationId` 迁至 `lin.core`
+- 新增数据迁移导出 `MigrationExport`，用于跨包名搬运配置与模块数据
+
 ## [1.1.9.2] - 2026-12-23
 ### 功能与体验
 - 更新包下载改由前台服务 `UpdateDownloadService` 承载：常驻进度通知（`19% · 12.4 MB / 64.5 MB`），切后台/退出设置页不断连；完成与失败在同一通知位改写文案，点击直达「软件更新」页
