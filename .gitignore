@@ -1,0 +1,19 @@
+# 签名密钥（绝对不能上传！泄露=他人可伪造你的签名APK）
+*.keystore
+*.jks
+
+# Android / Gradle 构建
+.gradle/
+.kotlin/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+
+# 构建产物 APK
+*.apk
+
+# 日志与临时文件
+*.log
+*.tmp

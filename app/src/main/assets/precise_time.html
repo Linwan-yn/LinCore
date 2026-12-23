@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0a0a1a">
+<title>精确北京时间</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+:root {
+  --primary-color: #00e5ff;
+  --secondary-color: #7700ff;
+  --accent-color: #ff00cc;
+  --dark-bg: #0a0a1a;
+  --text-color: #ffffff;
+  --glow-color: rgba(0, 229, 255, 0.7);
+  --transition-speed: 0.3s;
+}
+
+/*
+ * 关于高度：这里一律不用 vh。
+ * WebView 在 edge-to-edge 的 Activity 里被放在顶栏下方的 padding 区时，
+ * 部分内核对 100vh 的取值是「整块屏幕」而不是「WebView 自己的视口」——
+ * 于是 body 被撑得比可视区还高，页面多出一截可滚动距离，滚到底时
+ * 顶部内容就跑到顶栏底边之外，看起来像被顶栏盖住了。
+ * 改成让内容自然撑高 + 顶部对齐：不滚动、不裁切，永远从顶栏下方第一行开始。
+ */
+html, body { min-height: 100%; }
+
+body {
+  font-family: system-ui, -apple-system, 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  background: var(--dark-bg);
+  color: var(--text-color);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: center;
+  padding: 12px 14px 16px;
+  position: relative;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: none;
+  -webkit-overflow-scrolling: touch;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 背景网格：纯 CSS 渐变，不用图片也不用滤镜，几乎不吃 GPU */
+.tech-bg {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.grid-lines {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(0, 229, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 229, 255, 0.03) 1px, transparent 1px);
+  background-size: 50px 50px;
+  opacity: 0.5;
+}
+
+.container {
+  width: 100%;
+  max-width: 1100px;
+  flex: 0 0 auto;
+  background: rgba(10, 10, 25, 0.9);
+  border-radius: 20px;
+  padding: 18px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+  border: 1px solid rgba(0, 229, 255, 0.25);
+  position: relative;
+  z-index: 1;
+  transition: var(--transition-speed);
+}
+
+/* 顶部渐变导线 */
+.container::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0;
+  width: 100%;
+  height: 3px;
+  border-radius: 20px 20px 0 0;
+  background: linear-gradient(90deg, var(--primary-color), var(--secondary-color), var(--accent-color));
+  box-shadow: 0 0 15px var(--primary-color);
+}
+
+.header { text-align: center; margin-bottom: 18px; position: relative; padding-bottom: 12px; }
+
+.header::after {
+  content: '';
+  position: absolute;
+  bottom: 0; left: 50%;
+  transform: translateX(-50%);
+  width: 180px;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--primary-color), transparent);
+}
+
+.main-title {
+  font-size: 1.6rem;
+  margin-bottom: 8px;
+  background: linear-gradient(90deg, var(--primary-color), var(--secondary-color), var(--accent-color));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  letter-spacing: 1px;
+}
+
+.subtitle { font-size: 0.8rem; opacity: 0.85; margin: 0 auto; line-height: 1.5; }
+
+/* 诗词区 */
+.poetry-display {
+  background: rgba(20, 25, 50, 0.7);
+  border-radius: 12px;
+  padding: 14px;
+  margin-bottom: 16px;
+  border-left: 4px solid var(--primary-color);
+  box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+  text-align: center;
+  font-style: italic;
+  cursor: pointer;
+  transition: transform var(--transition-speed), box-shadow var(--transition-speed);
+}
+
+.poetry-display:active { transform: scale(0.99); }
+
+.poetry-text { font-size: 0.9rem; line-height: 1.7; margin-bottom: 6px; color: #e6f7ff; transition: opacity 0.4s ease; }
+.poetry-author { font-size: 0.75rem; opacity: 0.7; text-align: right; transition: opacity 0.4s ease; }
+
+/* 主时间区 */
+.main-time-container {
+  background: rgba(15, 20, 45, 0.85);
+  border-radius: 15px;
+  padding: 14px 6px;
+  margin-bottom: 16px;
+  border: 1px solid rgba(0, 229, 255, 0.25);
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.4);
+  position: relative;
+  overflow: hidden;
+}
+
+.compact-time-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: nowrap;
+  min-height: 72px;
+  width: 100%;
+}
+
+.time-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 52px;
+  padding: 8px 3px;
+  margin: 0 2px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid rgba(0, 229, 255, 0.15);
+  transition: border-color var(--transition-speed), background var(--transition-speed);
+}
+
+.time-value {
+  font-size: 1.3rem;
+  font-weight: bold;
+  font-family: ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  margin-bottom: 3px;
+  text-align: center;
+  min-width: 34px;
+}
+
+.hour-value { color: #00e5ff; text-shadow: 0 0 8px rgba(0, 229, 255, 0.5); }
+.minute-value { color: #00ffaa; text-shadow: 0 0 8px rgba(0, 255, 170, 0.5); }
+.second-value { color: #00ff66; text-shadow: 0 0 8px rgba(0, 255, 102, 0.5); }
+.millisecond-value { color: #ffcc00; text-shadow: 0 0 8px rgba(255, 204, 0, 0.5); }
+.microsecond-value { color: #ff6600; text-shadow: 0 0 8px rgba(255, 102, 0, 0.5); }
+
+.simple-mode .hour-value,
+.simple-mode .minute-value,
+.simple-mode .second-value,
+.simple-mode .millisecond-value,
+.simple-mode .microsecond-value { color: #ffffff; text-shadow: none; }
+
+.simple-mode .time-card { background: rgba(0, 0, 0, 0.2); border-color: rgba(255, 255, 255, 0.1); }
+
+.time-label { font-size: 0.58rem; opacity: 0.8; text-align: center; white-space: nowrap; }
+
+.time-separator {
+  font-size: 1.1rem;
+  font-weight: bold;
+  color: rgba(255, 255, 255, 0.3);
+  margin: 0 1px;
+  padding-bottom: 8px;
+}
+
+/* 控制面板 */
+.control-panel { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+
+.toggle-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: rgba(0, 0, 0, 0.3);
+  border-radius: 8px;
+  border: 1px solid rgba(0, 229, 255, 0.25);
+  cursor: pointer;
+  transition: border-color var(--transition-speed), background var(--transition-speed);
+}
+
+.toggle-switch:active, .toggle-switch.active {
+  background: rgba(0, 229, 255, 0.1);
+  border-color: var(--primary-color);
+}
+
+.switch-icon { color: var(--primary-color); font-size: 0.95rem; }
+.switch-label { font-size: 0.82rem; }
+
+.status-indicator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: rgba(0, 100, 0, 0.2);
+  border-radius: 8px;
+  border: 1px solid rgba(0, 255, 0, 0.3);
+}
+
+.status-icon { color: #00ff00; font-size: 0.62rem; animation: pulse 2s infinite; }
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.status-text { font-size: 0.82rem; color: #00ffaa; }
+
+/* 状态栏 */
+.status-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  background: rgba(0, 0, 0, 0.25);
+  border-radius: 10px;
+  border: 1px solid rgba(0, 229, 255, 0.1);
+  font-size: 0.76rem;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.status-item { display: flex; align-items: center; gap: 5px; }
+.info-icon { color: var(--primary-color); font-size: 0.82rem; }
+.info-value { color: #00ffaa; font-weight: bold; font-variant-numeric: tabular-nums; }
+
+.footer {
+  text-align: center;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 0.7rem;
+  opacity: 0.7;
+  line-height: 1.6;
+  width: 100%;
+}
+
+/* 卡片点击后的小提示（单个复用节点，不再每次新建 DOM） */
+#tap-tip {
+  position: fixed;
+  left: 0; top: 0;
+  z-index: 1000;
+  pointer-events: none;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  white-space: nowrap;
+  background: rgba(0, 0, 0, 0.9);
+  border: 1px solid var(--primary-color);
+  color: #fff;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+@media (min-width: 520px) {
+  body { padding: 20px; }
+  .container { padding: 25px; }
+  .main-title { font-size: 2rem; }
+  .subtitle { font-size: 0.88rem; }
+  .poetry-text { font-size: 1rem; }
+  .time-card { min-width: 72px; padding: 12px 8px; margin: 0 3px; }
+  .time-value { font-size: 1.7rem; min-width: 46px; }
+  .time-label { font-size: 0.72rem; }
+  .time-separator { font-size: 1.5rem; margin: 0 5px; }
+  .compact-time-row { min-height: 90px; }
+}
+</style>
+</head>
+<body>
+<div class="tech-bg"><div class="grid-lines"></div></div>
+
+<div class="container" id="main-container">
+  <div class="header">
+    <h1 class="main-title">精确北京时间</h1>
+    <p class="subtitle">精确至微秒的北京时间显示系统</p>
+    <p class="subtitle">时间永不停歇，诗意伴随永恒</p>
+  </div>
+
+  <div class="poetry-display" id="poetry-display">
+    <p class="poetry-text" id="poetry-text">时间如流水，不舍昼夜；科技如明灯，照亮未来。</p>
+    <p class="poetry-author" id="poetry-author">—— </p>
+  </div>
+
+  <div class="main-time-container">
+    <div class="compact-time-row">
+      <div class="time-card">
+        <div class="time-value hour-value" id="hours">00</div>
+        <div class="time-label">时 (H)</div>
+      </div>
+      <div class="time-separator">:</div>
+      <div class="time-card">
+        <div class="time-value minute-value" id="minutes">00</div>
+        <div class="time-label">分 (M)</div>
+      </div>
+      <div class="time-separator">:</div>
+      <div class="time-card">
+        <div class="time-value second-value" id="seconds">00</div>
+        <div class="time-label">秒 (S)</div>
+      </div>
+      <div class="time-separator">:</div>
+      <div class="time-card">
+        <div class="time-value millisecond-value" id="milliseconds">000</div>
+        <div class="time-label">毫秒 (MS)</div>
+      </div>
+      <div class="time-separator">:</div>
+      <div class="time-card">
+        <div class="time-value microsecond-value" id="microseconds">000</div>
+        <div class="time-label">微秒 (ΜS)</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="control-panel">
+    <div class="status-indicator">
+      <span class="status-icon">●</span>
+      <span class="status-text">实时更新中</span>
+    </div>
+    <div class="toggle-switch" id="toggle-poetry">
+      <span class="switch-icon">✎</span>
+      <span class="switch-label">换诗词</span>
+    </div>
+    <div class="toggle-switch" id="toggle-style">
+      <span class="switch-icon">◐</span>
+      <span class="switch-label">简约风格</span>
+    </div>
+  </div>
+
+  <div class="status-bar">
+    <div class="status-item">
+      <span class="info-icon">◷</span>
+      <span>北京时间: <span class="info-value" id="current-time">--:--:--</span></span>
+    </div>
+    <div class="status-item">
+      <span class="info-icon">◔</span>
+      <span>刷新率: <span class="info-value" id="update-rate">-- FPS</span></span>
+    </div>
+    <div class="status-item">
+      <span class="info-icon">▣</span>
+      <span>精度: <span class="info-value">毫秒(实)/微秒(模)</span></span>
+    </div>
+  </div>
+
+  <div class="footer">
+    <p>精确北京时间系统 © 2026</p>
+    <p>时间永不停歇，科技记录永恒</p>
+    <p>时间基准取自设备系统时钟（NTP 同步后即为北京时间）</p>
+    <p>微秒级精度为模拟计算，系统实际精度为毫秒级</p>
+  </div>
+</div>
+
+<div id="tap-tip"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var hoursElement = document.getElementById('hours');
+  var minutesElement = document.getElementById('minutes');
+  var secondsElement = document.getElementById('seconds');
+  var millisecondsElement = document.getElementById('milliseconds');
+  var microsecondsElement = document.getElementById('microseconds');
+  var currentTimeElement = document.getElementById('current-time');
+  var updateRateElement = document.getElementById('update-rate');
+  var poetryTextElement = document.getElementById('poetry-text');
+  var poetryAuthorElement = document.getElementById('poetry-author');
+  var togglePoetryElement = document.getElementById('toggle-poetry');
+  var toggleStyleElement = document.getElementById('toggle-style');
+  var mainContainer = document.getElementById('main-container');
+  var tapTip = document.getElementById('tap-tip');
+
+  var lastFpsStamp = 0;
+  var frameCount = 0;
+  var isSimpleMode = false;
+  var poetryTimer = null;
+
+  // 上一帧写进 DOM 的值：只有真的变了才碰 DOM。
+  // 每帧无脑写 5 个 textContent 会让浏览器每帧做一次文本重排，这是这种页面最容易被忽略的掉帧源。
+  var shown = { h: -1, m: -1, s: -1, ms: -1, us: -1, clock: '' };
+
+  var poetryLibrary = [
+    { text: "光阴如箭，日月如梭，唯有科技能定格刹那。", author: "林挽" },
+    { text: "时间是宇宙的诗歌，每一秒都是独特的韵律。", author: "科技箴言" },
+    { text: "逝者如斯夫，不舍昼夜。", author: "《论语》" },
+    { text: "劝君莫惜金缕衣，劝君惜取少年时。", author: "杜秋娘《金缕衣》" },
+    { text: "盛年不重来，一日难再晨。及时当勉励，岁月不待人。", author: "陶渊明《杂诗》" },
+    { text: "时间是一切财富中最宝贵的财富。", author: "德奥弗拉多" },
+    { text: "流光容易把人抛，红了樱桃，绿了芭蕉。", author: "蒋捷《一剪梅·舟过吴江》" },
+    { text: "时间像奔腾澎湃的急湍，它一去无还，毫不留恋。", author: "塞万提斯" },
+    { text: "明日复明日，明日何其多。我生待明日，万事成蹉跎。", author: "钱福《明日歌》" },
+    { text: "一寸光阴一寸金，寸金难买寸光阴。", author: "《增广贤文》" },
+    { text: "岁月不居，时节如流。", author: "孔融《论盛孝章书》" },
+    { text: "天可补，海可填，南山可移。日月既往，不可复追。", author: "曾国藩" },
+    { text: "时间就是生命，时间就是速度，时间就是力量。", author: "郭沫若" },
+    { text: "合理安排时间，就等于节约时间。", author: "培根" },
+    { text: "时间是世界上一切成就的土壤。", author: "麦金西" },
+    { text: "科技让时间变得可测量，但生命的价值无法用时间衡量。", author: "林挽" }
+  ];
+
+  function pad(value, width) {
+    var s = String(value);
+    while (s.length < width) s = '0' + s;
+    return s;
+  }
+
+  function changePoetry() {
+    var poetry = poetryLibrary[Math.floor(Math.random() * poetryLibrary.length)];
+    poetryTextElement.style.opacity = '0';
+    poetryAuthorElement.style.opacity = '0';
+    setTimeout(function () {
+      poetryTextElement.textContent = poetry.text;
+      poetryAuthorElement.textContent = '—— ' + poetry.author;
+      poetryTextElement.style.opacity = '1';
+      poetryAuthorElement.style.opacity = '1';
+    }, 220);
+  }
+
+  function toggleStyle() {
+    isSimpleMode = !isSimpleMode;
+    mainContainer.classList.toggle('simple-mode', isSimpleMode);
+    toggleStyleElement.querySelector('.switch-label').textContent =
+      isSimpleMode ? '彩色风格' : '简约风格';
+    toggleStyleElement.classList.toggle('active', isSimpleMode);
+  }
+
+  var lastRender = 0;
+
+  function tick(timestamp) {
+    // FPS：每秒结算一次
+    frameCount++;
+    if (!lastFpsStamp) lastFpsStamp = timestamp;
+    if (timestamp - lastFpsStamp >= 1000) {
+      var fps = Math.round((frameCount * 1000) / (timestamp - lastFpsStamp));
+      updateRateElement.textContent = fps + ' FPS';
+      frameCount = 0;
+      lastFpsStamp = timestamp;
+    }
+
+    // 120Hz 屏上毫秒 / 微秒位每秒刷 120 次，人眼分辨不出与 60 次的差别，
+    // 但合成与文字光栅化开销翻倍。这里把实际绘制压到 60fps 上限。
+    if (timestamp - lastRender < 16) {
+      requestAnimationFrame(tick);
+      return;
+    }
+    lastRender = timestamp;
+
+    var now = new Date();
+    var h = now.getHours();
+    var m = now.getMinutes();
+    var s = now.getSeconds();
+    var ms = now.getMilliseconds();
+
+    if (h !== shown.h) { shown.h = h; hoursElement.textContent = pad(h, 2); }
+    if (m !== shown.m) { shown.m = m; minutesElement.textContent = pad(m, 2); }
+    if (s !== shown.s) {
+      shown.s = s;
+      secondsElement.textContent = pad(s, 2);
+      // 时钟串每秒才变，没必要每帧做一次 locale 格式化
+      var clock = pad(h, 2) + ':' + pad(m, 2) + ':' + pad(s, 2);
+      if (clock !== shown.clock) { shown.clock = clock; currentTimeElement.textContent = clock; }
+    }
+    if (ms !== shown.ms) { shown.ms = ms; millisecondsElement.textContent = pad(ms, 3); }
+
+    // 微秒是模拟量（系统时钟只到毫秒），跟着真实时间平滑推进
+    var us = Math.floor(Math.abs(Math.sin(now.getTime() / 1000 * 20) * 999));
+    if (us !== shown.us) { shown.us = us; microsecondsElement.textContent = pad(us, 3); }
+
+    requestAnimationFrame(tick);
+  }
+
+  // 时间卡片点击提示：复用同一个节点，避免每次都 appendChild 一个 fixed 层
+  var tipTimer = null;
+  Array.prototype.forEach.call(document.querySelectorAll('.time-card'), function (card) {
+    card.addEventListener('click', function () {
+      var value = card.querySelector('.time-value').textContent;
+      var label = card.querySelector('.time-label').textContent;
+      var rect = card.getBoundingClientRect();
+      tapTip.textContent = label + ': ' + value;
+      tapTip.style.left = Math.max(8, rect.left + rect.width / 2 - 40) + 'px';
+      tapTip.style.top = Math.max(8, rect.top - 34) + 'px';
+      tapTip.style.opacity = '1';
+      clearTimeout(tipTimer);
+      tipTimer = setTimeout(function () { tapTip.style.opacity = '0'; }, 1200);
+    });
+  });
+
+  togglePoetryElement.addEventListener('click', changePoetry);
+  toggleStyleElement.addEventListener('click', toggleStyle);
+  document.getElementById('poetry-display').addEventListener('click', changePoetry);
+
+  requestAnimationFrame(tick);
+  poetryTimer = setInterval(changePoetry, 20000);
+  setTimeout(changePoetry, 400);
+})();
+</script>
+</body>
+</html>
