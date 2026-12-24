@@ -429,6 +429,13 @@ class LinService : ILinService.Stub() {
 
     override fun attachUserService(binder: IBinder?, options: Bundle?) {
         bridge.handleAttachUserService(binder, options)
+        // 1.1.9.3：bridge 只喂 manager 层（打「UserService 已附加」），adapter 层拿不到，
+        // 客户端的 conn.connected(binder) 就永远发不出去——表现为客户端等满 20 秒后重建。
+        // 这里补上 adapter 通知，两条码位（ILinService / IShizukuService）走同一套解析。
+        if (binder != null && options != null) {
+            runCatching { shizukuServiceIntercept.onUserServiceAttached(options, binder) }
+                .onFailure { LOGGER.w(it, "attachUserService: 通知 adapter 层失败") }
+        }
     }
 
     override fun getUserServiceCount(): Int {
@@ -564,21 +571,28 @@ class LinService : ILinService.Stub() {
                 LOGGER.i("管理器已连接，授予无障碍服务权限...")
                 ManagerGrantHelper.grantAccessibilityService()
             }
-            try {
-                // 带 pid/uid：管理器有主进程与 :guard 两个 binder 连接，都会注册死亡回调，
-                // 原文案一模一样，一次重装会打出两条「管理器进程已死亡」让人误以为崩了两次。
-                val deadUid = callingUid
-                val deadPid = callingPid
-                application.asBinder().linkToDeath({
-                    LOGGER.i("管理器进程已死亡: uid=%d, pid=%d（该连接已断开；主进程/guard 各一条属正常）",
-                        deadUid, deadPid)
-                    if (configManager.isAccessibilityAutoStartEnabled()) {
-                        LOGGER.i("正在授予无障碍服务权限...")
-                        ManagerGrantHelper.grantAccessibilityService()
-                    }
-                }, 0)
-            } catch (e: Throwable) {
-                LOGGER.w(e, "监控管理器进程死亡失败")
+            // 只在**新建** client 记录时注册一次死亡回调。
+            // #344 真机取证（12-24 12:21）：管理器主进程与 :guard 每 5 秒重连一次，
+            // 日志覆盖的 2 小时内 attach 了 428 + 425 次；旧实现每次 attach 都
+            // linkToDeath 且从不 unlink，同一个 binder 上累积几百个回调，进程一死
+            // 41ms 内刷出几百条「管理器进程已死亡」，还重复跑几百次无障碍授予。
+            if (existingClient == null) {
+                try {
+                    // 带 pid/uid：管理器有主进程与 :guard 两个 binder 连接，各注册一次，
+                    // 原文案一模一样，一次重装会打出两条「管理器进程已死亡」让人误以为崩了两次。
+                    val deadUid = callingUid
+                    val deadPid = callingPid
+                    application.asBinder().linkToDeath({
+                        LOGGER.i("管理器进程已死亡: uid=%d, pid=%d（该连接已断开；主进程/guard 各一条属正常）",
+                            deadUid, deadPid)
+                        if (configManager.isAccessibilityAutoStartEnabled()) {
+                            LOGGER.i("正在授予无障碍服务权限...")
+                            ManagerGrantHelper.grantAccessibilityService()
+                        }
+                    }, 0)
+                } catch (e: Throwable) {
+                    LOGGER.w(e, "监控管理器进程死亡失败")
+                }
             }
         }
 

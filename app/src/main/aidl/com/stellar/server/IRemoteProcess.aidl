@@ -1,21 +1,23 @@
 package com.stellar.server;
 
-// 同 moe.shizuku.server.IRemoteProcess：事务码显式固定为原隐式顺序 1..8。
+// 同 moe.shizuku.server.IRemoteProcess：必须走 AIDL 隐式顺序 1..8。
+// 写 `method() = N` 会让事务号变成 FIRST_CALL_TRANSACTION + N（整体 +1），
+// 接口错位一位，客户端取流拿到 null PFD。详见 moe 那份的注释。
 interface IRemoteProcess {
 
-    ParcelFileDescriptor getOutputStream() = 1;
+    ParcelFileDescriptor getOutputStream();
 
-    ParcelFileDescriptor getInputStream() = 2;
+    ParcelFileDescriptor getInputStream();
 
-    ParcelFileDescriptor getErrorStream() = 3;
+    ParcelFileDescriptor getErrorStream();
 
-    int waitFor() = 4;
+    int waitFor();
 
-    int exitValue() = 5;
+    int exitValue();
 
-    void destroy() = 6;
+    void destroy();
 
-    boolean alive() = 7;
+    boolean alive();
 
-    boolean waitForTimeout(long timeout, String unit) = 8;
+    boolean waitForTimeout(long timeout, String unit);
 }

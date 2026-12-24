@@ -321,7 +321,7 @@ class Logger(private val tag: String?) {
             }
         }
 
-        /** 追加服务端运行日志到文件（200KB 内循环截断，不可写时降级到 logcat 告警）。 */
+        /** 追加服务端运行日志到文件（1MB 内循环截断，不可写时降级到 logcat 告警）。 */
         private fun appendToRuntimeLog(line: String) {
             try {
                 val f = ensureWritableLogFile(
@@ -331,9 +331,12 @@ class Logger(private val tag: String?) {
                     return
                 }
                 healBrokenHead(f)
-                // 收到 160KB 再收缩，留出余量，避免每写几行就进一次收缩
-                if (f.exists() && f.length() > 200 * 1024) {
-                    truncateKeepTail(f, 160L * 1024)
+                // 收到 800KB 再收缩，留出余量，避免每写几行就进一次收缩。
+                // 原阈值 200KB/160KB 在连点压测下约 20 秒就轮转一次：实测一轮约 588 次命令，
+                // 报告只剩尾部 94 次，pipe 编号跨度 #1907~#2182 只对应 91 个进程，
+                // 与真实压测次数严重不匹配，newProcess/releaseStreams 配平计数因此失真。
+                if (f.exists() && f.length() > 1024 * 1024) {
+                    truncateKeepTail(f, 800L * 1024)
                 }
                 f.appendText(line + "\n")
             } catch (t: Throwable) {

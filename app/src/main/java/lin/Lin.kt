@@ -326,6 +326,14 @@ object Lin {
 
     fun getService(): ILinService? = service
 
+    /**
+     * 当前持有的服务端 Binder 本体。
+     * 用于判定「服务端换代」：新实例起来后 BinderSender 会派发新 Binder，
+     * 这里返回的对象随之换成新的，引用比较即可区分新旧实例。
+     * （[getService] 每次 asInterface 都会造新代理对象，不能拿来比引用。）
+     */
+    fun currentBinder(): IBinder? = binder
+
     fun getPackageName(): String? = packageName
 
     fun addServiceStartedListener(listener: OnServiceStartedListener, handler: Handler? = null) {

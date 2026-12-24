@@ -2,7 +2,7 @@
 
 基于 Shizuku 13.5.4 与 Sui 深度定制的授权管理工具。保留原版全部能力，另加无线调试自启、进程守护、模块 WebUI、内置更新等系统级功能，装好即用。
 
-`v1.1.9.2` · 包名 `lin.core` · Android 7.0+ · 无线调试 / ADB / Root
+`v1.1.9.3` · 包名 `lin.core` · Android 7.0+ · 无线调试 / ADB / Root
 
 ## 特性
 
@@ -19,7 +19,8 @@
 
 | 版本 | 日期 | 安装包 |
 | :--- | :--- | :---: |
-| **v1.1.9.2** 最新 | 2026-12-23 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.2/LinCore-1.1.9.2-20261223.apk) |
+| **v1.1.9.3** 最新 | 2026-12-24 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.3/LinCore-1.1.9.3-20261224.apk) |
+| v1.1.9.2 | 2026-12-23 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.2/LinCore-1.1.9.2-20261223.apk) |
 | v1.1.9.1 | 2026-12-20 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.9.1) |
 | v1.1.8 | 2026-12-17 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.8) |
 
@@ -67,6 +68,15 @@
 3. 配对成功后自动启动服务，首页显示「正在运行中」
 
 ## 最近版本要点
+
+### v1.1.9.3 — 2026-12-24
+
+- 修 UserService 记录跨启动复用：上一轮的死亡回调迟到会误杀新一轮连接，AutoJS6 因此每 53ms 断连、30 秒判超时自杀
+- 修 `IRemoteProcess` 事务号整体错位一位：显式 `= N` 让客户端取流拿到 null 管道，报空 NPE，症状像「没连上」
+- 修服务端进程收尾：`destroy()` 先等 stdin 数据搬完再关流，进程 fd 全部释放，不再「有时候操作失败」
+- 修旧实例清理失效：`app_process` 的 comm 恒为 `main`，按名匹配永远清不掉，三个服务端曾同时空转
+- 修「重启服务」必失败：旧判据读的是管理器进不去的目录，恒判失败；改按 Binder 换代判定，且首用服务端自身身份重启
+- 底部导航默认改为「原生液态玻璃」；服务端日志轮转放宽到 1MB，长稳压测不再丢前半段
 
 ### v1.1.9.2 — 2026-12-23
 

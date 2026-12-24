@@ -94,9 +94,11 @@ class UserServiceRecord(
             val data = Parcel.obtain()
             val reply = Parcel.obtain()
             try {
-                binder.transact(UserServiceConstants.TRANSACTION_DESTROY, data, reply, 0)
-                reply.readException()
-                LOGGER.i("已调用服务内置 destroy()")
+                // 1.1.9.3-fix10：对齐官方 UserServiceRecord.destroy()，DESTROY 用 oneway 发出。
+                // 原来 flags=0 是同步 transact，会一直等对端 onTransact 返回；对端若是被冻住的
+                // 进程或 AIDL 未实现该 code，这里就把调用方（可能是 AIDL 线程）长时间挂住。
+                binder.transact(UserServiceConstants.TRANSACTION_DESTROY, data, null, android.os.IBinder.FLAG_ONEWAY)
+                LOGGER.i("已发出服务内置 destroy()")
             } catch (e: Exception) {
                 LOGGER.w(e, "调用服务 destroy() 失败")
             } finally {

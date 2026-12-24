@@ -204,19 +204,30 @@ object ShizukuManager {
      *  2. 新进程自己 init 时的 cleanupStaleServers 收掉旧进程；
      *  3. 全程不碰无线调试 / ADB 端口，端口探不到也能重启。
      *
-     * 成功判据用 launch.log 里出现新 PID（App 读不到 shell 进程的 /proc，只能看日志），
-     * 15 秒内没有新 PID 就判定失败，由调用方回落 ADB 通道。
+     * 成功判据是「Lin Binder 换代」：新服务端起好后由 BinderSender 把新 Binder 派发回
+     * 管理器，引用与 fork 前抓到的那个不同即视为成功（20 秒超时）。
+     * 不要用 launch.log 里的新 PID 判定：那个目录属 shell，管理器进不去，
+     * lastLaunchPid 恒返回 -1——旧实现据此每次重启都误判失败，白白回落 ADB 通道，
+     * 旧进程也没人收（真机攒出三个 Lin_server 并存）。
      */
     suspend fun restartViaServerSelf(ctx: Context): String = withContext(Dispatchers.IO) {
         try {
             val apk = ctx.applicationInfo?.sourceDir
             if (apk.isNullOrEmpty()) return@withContext "服务端自重启失败：取不到 base.apk"
 
+            // 必须在 fork 之前抓住旧 Binder：新进程起来后 Lin.binder 会被派发成新的，
+            // 到那时再取拿到的就是新进程，exit() 会把刚起来的服务端关掉。
+            val oldBinder = runCatching { lin.Lin.currentBinder() }.getOrNull()
+                ?: return@withContext "服务端自重启失败：当前没有可用的服务端 Binder，无法确认换代"
+            val oldService = runCatching { lin.Lin.getService() }.getOrNull()
+
+            // launch.log 只用来补诊断信息，不参与成败判定。
+            // 它在 /data/local/tmp/LinCore/Lin/log/ 下，该目录属 shell，管理器(u0_a363)
+            // 进不去，lastLaunchPid 恒返回 -1。旧实现拿它判「新进程有没有起来」，
+            // 于是每次重启都误判失败 —— 新进程其实起了（真机取证 11:24:54 / 11:25:22
+            // 两条启动记录），管理器却退回无线调试通道，旧进程也没人收，攒出三个 Lin_server。
             val launchLog = File("/data/local/tmp/LinCore/Lin/log/Lin_server_launch.log")
             val beforePid = lastLaunchPid(launchLog)
-            // 必须在 fork 之前抓住旧 Binder：新进程起来后 Lin.service 会被替换成新的，
-            // 到那时再 getService() 拿到的就是新进程，exit() 会把刚起来的服务端关掉。
-            val oldService = runCatching { lin.Lin.getService() }.getOrNull()
 
             val logPath = launchLog.absolutePath
             // 关键：不能让 sh 用 exec 顶替成 app_process。
@@ -240,31 +251,42 @@ object ShizukuManager {
                 return@withContext "服务端自重启失败：服务端拒绝执行（${e?.javaClass?.simpleName}: ${e?.message}）"
             }
 
-            var newPid = -1
-            val deadline = System.currentTimeMillis() + 15_000L
+            // 成败判据换成「Binder 换代」：新服务端起来后由 BinderSender 把新的 binder
+            // 派发回管理器，引用必然与旧的不同。这是权威信号，不依赖任何文件权限。
+            var newBinder: IBinder? = null
+            val deadline = System.currentTimeMillis() + 20_000L
             while (System.currentTimeMillis() < deadline) {
-                delay(400)
-                val p = lastLaunchPid(launchLog)
-                if (p > 0 && p != beforePid) { newPid = p; break }
+                delay(200)
+                val b = runCatching { lin.Lin.currentBinder() }.getOrNull()
+                if (b != null && b !== oldBinder) {
+                    newBinder = b
+                    break
+                }
             }
-            if (newPid <= 0) {
-                return@withContext "服务端自重启失败：15 秒内 launch.log 没有出现新的启动记录（旧 PID=$beforePid）"
+            val newPid = lastLaunchPid(launchLog)
+            if (newBinder == null) {
+                return@withContext "服务端自重启失败：20 秒内新服务端 Binder 未就绪（fork 已下发）"
             }
 
-            // 新进程已写下启动行，再给它 2 秒完成 Binder 派发
-            delay(2_000)
-
-            // 旧进程必须由我们主动收掉，不能指望新进程的 cleanupStaleServers：
-            // 真机实测那条路在 shell 身份下读不到别的进程 /proc/<pid>/comm，
-            // 日志永远是「清理旧实例 0 个」，旧服务端会一直挂着（12:08 抓包：24520 仍在跑）。
-            // exit() 是管理器权限可调的，退出前会自己清理 UserService 与 daemon。
+            // 新服务端已接管。收旧实例有两道：
+            //  1. 新实例 bootstrap 的 cleanupStaleServers 按 starttime 杀掉更早的实例
+            //     （fix27 起判据从 comm 改成 cmdline，之前那条路空转）；
+            //  2. 这里再补一次优雅 exit()：它会顺带清理 UserService 与 daemon，
+            //     比被 SIGKILL 干净。旧进程若已被收掉会抛 DeadObject，忽略即可。
             val exitMsg = if (oldService == null) {
-                "; 旧进程未主动退出（拿不到旧 Binder）"
+                "，旧进程 Binder 未持有，交由新实例清理"
             } else {
                 runCatching { oldService.exit() }
-                "; 已请求旧进程退出"
+                "，已请求旧进程退出"
             }
-            "SELF-RESTART-OK（旧 PID=$beforePid，新 PID=$newPid）$exitMsg"
+            // PID 只是诊断信息，launch.log 读不到（目录属 shell）就整段不显示，
+            // 不要打「旧 PID=-1，新 PID=-1」这种看起来像故障的噪声。
+            val pidTxt = if (beforePid > 0 || newPid > 0) {
+                val o = if (beforePid > 0) beforePid.toString() else "不可见"
+                val n = if (newPid > 0) newPid.toString() else "不可见"
+                "（旧 PID=$o，新 PID=$n）"
+            } else ""
+            "SELF-RESTART-OK$pidTxt$exitMsg"
         } catch (t: Throwable) {
             "服务端自重启失败：${t.javaClass.simpleName}: ${t.message}"
         }

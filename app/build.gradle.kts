@@ -39,8 +39,13 @@ android {
         // 1.1.6：各页底部避让统一收窄到 48dp，卡片延伸进底栏后方；录制层底部端色贴近卡片面板底色，弱化避让区色差
         // 1.1.6 取证修补：服务端日志抓取对齐新目录 runtime/launch、诊断日志补内部回落、取证脚本放宽桥接 tag 过滤
         // 1.1.9：versionCode 取上传当天年月日；versionName 跟随指定版本，不擅自递增
-        versionCode = 20261223
-        versionName = "1.1.9.2"
+        // 1.1.9.3：UserService 记录按 launchId 隔离（修 AutoJS6 每 53ms 断连/30s 自杀循环）；
+        //          IRemoteProcess 事务码恢复隐式 1..8（显式 =N 会让整份接口错位一位）；
+        //          进程 destroy 时机与 fd 收尾（先等 stdin 搬完、轮询 exitValue、释放全部 pipe）；
+        //          安全 APK 根目录可写性探测 + 降级（修 74 次 lock EACCES）；
+        //          旧实例清理按 cmdline + starttime 台账；重启服务改 Binder 换代判定并首用服务端自身身份
+        versionCode = 20261224
+        versionName = "1.1.9.3"
         // 体积优化：仅保留 64 位 ABI（现代设备均为 arm64），只保留简体中文资源
         ndk {
             abiFilters += listOf("arm64-v8a")

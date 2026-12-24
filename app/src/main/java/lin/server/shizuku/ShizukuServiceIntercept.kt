@@ -8,6 +8,7 @@ import moe.shizuku.server.IShizukuService
 import moe.shizuku.server.IShizukuServiceConnection
 import lin.server.ConfigManager
 import lin.server.BinderSender
+import lin.server.userservice.UserServiceConstants
 import lin.server.util.Logger
 import lin.server.util.PackageManagerCompat
 import rikka.hidden.compat.PackageManagerApis
@@ -400,35 +401,65 @@ class ShizukuServiceIntercept(
         val callingUid = getCallingUid()
         val callingPid = getCallingPid()
         Log.d(TAG, "newProcess: uid=$callingUid, cmd=${cmd?.contentToString()}")
+        // 1.1.9.3-fix17：同时落文件日志。AppOpsNext 安装 native daemon 时只看得到客户端一句 NPE，
+        // 服务端这条 cmd 是判定「请求到底有没有到、跑的是什么」的唯一依据，不能被 logcat 滚掉。
+        LOGGER.i("newProcess: uid=%d, pid=%d, cmd=%s", callingUid, callingPid, cmd?.contentToString())
         val linProcess = withClearedIdentity { callback.newProcess(callingUid, callingPid, cmd, env, dir) }
         return LinRemoteProcessAdapter(linProcess)
     }
 
     override fun addUserService(conn: IShizukuServiceConnection?, args: android.os.Bundle?): Int {
+        // 1.1.9.3-fix11（取证）：入口与异常都必须落文件日志。
+        // 客户端 Shizuku.bindUserService 只 catch RemoteException，SecurityException 等会
+        // 被 AutoJS6 自己的 catch(Throwable){printStackTrace()} 吞掉，服务端此前完全看不到
+        // 「这一轮 bind 到底有没有到、是不是被权限挡掉」，导致排查只能靠猜。
+        LOGGER.i(
+            "addUserService 入口: uid=%d, pid=%d, conn=%s, args=%s",
+            getCallingUid(), getCallingPid(),
+            if (conn == null) "null" else "present",
+            if (args == null) "null" else "present"
+        )
         if (conn == null || args == null) {
+            LOGGER.e("addUserService 参数非法: conn=%s, args=%s", conn, args)
             throw IllegalArgumentException("conn or args is null")
         }
 
-        enforceCallingPermission("addUserService")
+        try {
+            enforceCallingPermission("addUserService")
+        } catch (e: SecurityException) {
+            LOGGER.e(e, "addUserService 被权限拒绝: uid=%d, pid=%d", getCallingUid(), getCallingPid())
+            throw e
+        } catch (e: Throwable) {
+            LOGGER.e(e, "addUserService 权限校验异常: uid=%d", getCallingUid())
+            throw e
+        }
 
         val callingUid = getCallingUid()
         val callingPid = getCallingPid()
 
-        Log.d(TAG, "addUserService: uid=$callingUid, pid=$callingPid")
-
-        return withClearedIdentity {
-            userServiceAdapter.addUserService(conn, args, callingUid, callingPid)
+        return try {
+            withClearedIdentity {
+                userServiceAdapter.addUserService(conn, args, callingUid, callingPid)
+            }.also { LOGGER.i("addUserService 返回: uid=%d, result=%d", callingUid, it) }
+        } catch (e: Throwable) {
+            LOGGER.e(e, "addUserService 抛异常: uid=%d, pid=%d", callingUid, callingPid)
+            throw e
         }
     }
 
     override fun removeUserService(conn: IShizukuServiceConnection?, args: android.os.Bundle?): Int {
-        if (conn == null || args == null) {
-            throw IllegalArgumentException("conn or args is null")
+        if (args == null) {
+            throw IllegalArgumentException("args is null")
         }
 
+        // 1.1.9.3：官方 Shizuku-API 的 unbindUserService(remove = true) 发的就是
+        // removeUserService(null /* (unused) */, args.forRemove(true))，conn 本来就允许为 null。
+        // 此前这里把 conn == null 当非法参数抛，导致 AutoJS6 每次 rebind 前的 unbind
+        // 都在服务端变成 IllegalArgumentException，记录永不清理、服务从不停止，
+        // 旧记录的 died 广播随即把新一轮刚注册的连接打成永久 dead。
         enforceCallingPermission("removeUserService")
 
-        Log.d(TAG, "removeUserService: uid=${getCallingUid()}")
+        Log.d(TAG, "removeUserService: uid=${getCallingUid()}, conn=${if (conn == null) "null" else "present"}")
 
         return withClearedIdentity {
             userServiceAdapter.removeUserService(conn, args)
@@ -536,13 +567,34 @@ class ShizukuServiceIntercept(
             Log.w(TAG, "attachUserService: binder or options is null")
             return
         }
+        onUserServiceAttached(options, binder)
+    }
 
+    /**
+     * 1.1.9.3：把 attach 事件转给 adapter 层（客户端连接簿记）。
+     *
+     * 背景：UserService 进程通过 Provider 回传的 binder，实际走的是 ILinService 码位
+     * → LinService.attachUserService → bridge → UserServiceManager，只喂了 manager 层；
+     * adapter 层的 records 只有 addUserService 会写，connected() 一次都发不出去，
+     * 客户端只能干等 20 秒后重建（AutoJS6 的 hasService 永远是 false）。
+     * 所以 LinService 侧也要调这里，两个码位共用同一套 token 解析。
+     *
+     * token 有两个来源：进程侧写的是 stellar:userservice-token（历史命名），
+     * 而 IShizukuService 官方口径是 shizuku:user-service-arg-token。两个都读，
+     * 否则单读任一个都会静默丢事件（以前就是这里不匹配，且不留任何日志）。
+     */
+    fun onUserServiceAttached(options: android.os.Bundle, binder: android.os.IBinder) {
         val token = options.getString(ShizukuApiConstants.UserServiceArgs.TOKEN)
-        if (token != null) {
-            Log.d(TAG, "attachUserService: token=$token")
-            withClearedIdentity {
-                userServiceAdapter.onLinServiceAttached(token, binder)
-            }
+            ?: options.getString(UserServiceConstants.OPT_TOKEN)
+
+        if (token == null) {
+            Log.w(TAG, "attachUserService: 未找到 token，keys=${options.keySet()}")
+            return
+        }
+
+        Log.d(TAG, "attachUserService: token=$token")
+        withClearedIdentity {
+            userServiceAdapter.onLinServiceAttached(token, binder)
         }
     }
 

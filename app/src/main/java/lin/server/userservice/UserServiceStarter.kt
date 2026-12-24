@@ -79,6 +79,8 @@ object UserServiceStarter {
             Looper.prepareMainLooper()
         }
 
+        installCrashGuard()
+
         var token: String? = null
         var packageName: String? = null
         var className: String? = null
@@ -142,6 +144,41 @@ object UserServiceStarter {
 
         Log.i(TAG, "UserService 退出")
         exitProcess(0)
+    }
+
+    /**
+     * 1.1.9.3-fix15：宿主 App 的后台协程崩在 UserService 进程里时，不要连进程一起杀掉。
+     *
+     * 现场（AppOpsNext 1.8.0 / Android 17 / API 37）：
+     *   Application.onCreate 抛 IllegalStateException: ApplicationSharedMemory not initialized
+     *   （WindowManagerGlobal.getWindowManagerService -> KeyguardManager -> SystemServiceRegistry，
+     *     app_process 进程没有 ActivityThread 正常启动时建的那份 ApplicationSharedMemory）
+     *   → 宿主的 WorkManager 默认初始化没跑
+     *   → 它的 NewAppPolicyCoordinator 仍在 Dispatchers.Default 上跑，调 WorkManager.getInstance()
+     *   → IllegalStateException 未捕获 → RuntimeInit 默认处理 → SIGKILL 整个 UserService 进程
+     *   → 客户端 onServiceConnected 里 binder.pingBinder() 立刻 false（"empty or dead binder"）
+     *
+     * 进程活着的价值远大于那一个后台协程：binder 通道、AppOps 读写全在这个进程里，
+     * 崩一次客户端就整轮连不上，还要等僵尸重建。所以后台线程的未捕获异常只留痕、不退出；
+     * 主线程崩溃仍然退出，因为 Looper 已经废了，留着只会挂更难看。
+     */
+    private fun installCrashGuard() {
+        val mainThread = Looper.getMainLooper().thread
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            val message = "${throwable.javaClass.name}: ${throwable.message}"
+            if (thread === mainThread) {
+                logFile("主线程未捕获异常，进程退出: $message")
+                Log.e(TAG, "主线程未捕获异常", throwable)
+                android.os.Process.killProcess(android.os.Process.myPid())
+            } else {
+                logFile(
+                    "CrashGuard",
+                    "后台线程未捕获异常（已吞掉，进程继续）: thread=${thread.name}, $message",
+                    throwable
+                )
+                Log.e(TAG, "后台线程未捕获异常（已吞掉，进程继续）: thread=${thread.name}", throwable)
+            }
+        }
     }
 
     /**
@@ -238,9 +275,19 @@ object UserServiceStarter {
                 val info = app.applicationInfo
                 "res=${r != null}, appInfo=${info?.packageName}, uid=${info?.uid}"
             }.getOrElse { "probe失败: ${it.javaClass.simpleName}: ${it.message}" }
+            // 分类提示：shell 身份跑宿主 Application.onCreate 时，凡是要读写
+            // /data/user/0/<宿主包> 的初始化（DB、prefs、缓存目录）必然 EACCES。
+            // 这是身份边界，不是 LinCore 的绑定失败，日志里直接讲清楚，免得再被当成本项目 bug 排查。
+            val hint = when {
+                cause.javaClass.name.contains("SQLite", ignoreCase = true) ->
+                    " | 归属: 宿主侧身份边界（UserService 以 shell 运行，/data/user/0/${app.applicationInfo?.packageName} 不可达），不影响 LinCore 绑定"
+                cause is NullPointerException ->
+                    " | 归属: 宿主 onCreate 自身空指针，见下方现场探测"
+                else -> ""
+            }
             logFile(
                 "Application.onCreate 未调用: ${cause.javaClass.name}: ${cause.message}" +
-                    if (top.isNotEmpty()) " @ $top" else ""
+                    (if (top.isNotEmpty()) " @ $top" else "") + hint
             )
             logFile("Application.onCreate 现场: $probe")
         }.onSuccess {

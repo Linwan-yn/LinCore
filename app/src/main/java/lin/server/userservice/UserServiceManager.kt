@@ -21,10 +21,21 @@ import java.util.concurrent.ConcurrentHashMap
 class UserServiceManager {
     companion object {
         private val LOGGER = Logger("UserServiceManager")
-        private const val SAFE_APK_DIR = "/data/local/tmp/LinCore/Lin/Apk"
-        private const val SAFE_APK_PATH = "$SAFE_APK_DIR/Lin_safe.apk"
-        /** 安全 APK 跨进程互斥锁文件：放在 SAFE_APK_DIR 的上级，不随安全目录重建被删。 */
-        private const val CROSS_LOCK_PATH = "/data/local/tmp/LinCore/Lin/.safe_apk.lock"
+        /**
+         * 安全 APK 根目录候选。第一个是历史路径：它可能在某次 root 身份启动时被建成
+         * root:0700，此后 Lin_server 以 shell(2000) 运行时既不能在其中新建锁文件、
+         * 也不能建 Apk 子目录（实测 74 次 EACCES + 75 次回退原路径）。
+         * 按顺序探测「真的能创建文件」的目录，第一个可写者胜出。
+         */
+        private val SAFE_ROOT_CANDIDATES = arrayOf(
+            "/data/local/tmp/LinCore/Lin",
+            "/data/local/tmp/.lin_safe_apk",
+            "/data/local/tmp/LinCore/Lin/log"
+        )
+        private const val SAFE_APK_FILE_NAME = "Lin_safe.apk"
+        private const val CROSS_LOCK_FILE_NAME = ".safe_apk.lock"
+        /** 锁文件兜底位置：/data/local/tmp 本身是 shell:shell 0771，shell 恒可写。 */
+        private const val CROSS_LOCK_FALLBACK = "/data/local/tmp/.lin_safe_apk.lock"
         // 旧版路径残留：升级后自动清理（/data/local/tmp/stellar 与 /data/local/tmp/stellar_manager_safe.apk）
         private const val LEGACY_SAFE_APK_DIR = "/data/local/tmp/stellar"
         private const val LEGACY_SAFE_APK_PATH = "/data/local/tmp/stellar_manager_safe.apk"
@@ -39,6 +50,52 @@ class UserServiceManager {
         private const val FILE_MODE = 0x100 // 0400
         private const val PERMISSION_MASK = 0x1FF // 0777
         private val safeApkLock = Any()
+
+        /** 探测结果缓存：同一次进程生命周期内不变，避免每轮 UserService 启动都探一次。 */
+        @Volatile
+        private var resolvedSafeRoot: String? = null
+
+        /**
+         * 解析安全 APK 根目录。命中降级路径时打一条 W，下次取证能直接看出走了哪条。
+         */
+        private fun safeRoot(): String {
+            resolvedSafeRoot?.let { return it }
+            synchronized(safeApkLock) {
+                resolvedSafeRoot?.let { return it }
+                var chosen: String? = null
+                for (candidate in SAFE_ROOT_CANDIDATES) {
+                    if (probeWritableDir(candidate)) {
+                        chosen = candidate
+                        break
+                    }
+                }
+                val root = chosen ?: SAFE_ROOT_CANDIDATES[0]
+                resolvedSafeRoot = root
+                if (root != SAFE_ROOT_CANDIDATES[0]) {
+                    LOGGER.w(
+                        "安全 APK 主目录不可写（当前身份 uid=%d），改用降级目录: %s",
+                        Process.myUid(), root
+                    )
+                } else if (chosen != null) {
+                    LOGGER.i("安全 APK 根目录: %s", root)
+                }
+                return root
+            }
+        }
+
+        private fun safeApkPath(): String = "${safeRoot()}/$SAFE_APK_FILE_NAME"
+
+        /** 真正建一个探测文件再删掉——只有 hasWrite 权限通不过的目录才会在这里暴露。 */
+        private fun probeWritableDir(path: String): Boolean = runCatching {
+            val dir = File(path)
+            if (dir.exists() && !dir.isDirectory) return@runCatching false
+            if (!dir.exists() && !dir.mkdirs()) return@runCatching false
+            val probe = File(dir, ".lin_write_probe_${Process.myPid()}")
+            val ok = runCatching { probe.createNewFile() }.getOrDefault(false)
+            if (ok) runCatching { probe.delete() }
+            ok
+        }.getOrDefault(false)
+
         /** 同 key 的「8 秒内未附加」告警节流：60 秒内只报一次 ERROR，其余降为 WARN。 */
         private val attachWarnAt = ConcurrentHashMap<String, Long>()
         /** 同 key 的「复用已存在的服务」日志节流：应用（如 autojs6）会每 10 秒轮询一次，
@@ -191,59 +248,17 @@ class UserServiceManager {
 
         val record = newRecord!!
 
-        setupApkObserver(record, apkPath)
-
-        val cmd = generateStartCommand(record, apkPath, debug, use32Bit)
-        LOGGER.i("启动 UserService: %s", record.className)
-
-        // 1.1.2（Tasker/Dhizuku 用户服务超时修复）：用户服务进程启动后要经 Manager 的
-        // Lin Provider 把 service binder 回传给服务端。Manager 常是刚被 Provider call
-        // 拉起的冷进程，此时 Lin.binder 还没注入，回传会失败、进程直接退出，
-        // 服务端只能等 8 秒后报「未附加」。
-        // 在 exec 之前主动给 Manager 补发一次 Binder，让回传链路一启动就可用。
-        runCatching {
-            val managerUid = PackageManagerCompat.getApplicationInfo(
-                ServerConstants.MANAGER_APPLICATION_ID, 0, 0
-            )?.uid
-            if (managerUid != null) {
-                lin.server.BinderSender.resendBinderToUid(managerUid)
-            }
-        }.onFailure {
-            LOGGER.w(it, "启动前补发 Manager Binder 失败")
-        }
-
-        try {
-            Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd))
-            record.started = true
-            // v7（MT 授权超时修复·启动即崩留痕）：exec 只代表 shell 接受命令，子进程
-            // 可能在 app_process 加载类之前就退出（ClassNotFound / CLASSPATH 不可读），
-            // 那时 Lin_user_service.log 一行都不会有，看起来像"没起来"却查无实据。
-            //
-            // v11（误报修复）：单次 400ms 判定会把正常启动判成崩溃。实测
-            //   06:58:36.084 E 进程 exec 后 400ms 已消失
-            //   06:58:36.091 === UserServiceStarter 启动 ===   ← 7ms 后才进 main
-            //   06:58:36.308 UserService 已附加: pid=29344
-            // 原因是 exec 返回后还要经过 mkdir -p → CLASSPATH=... app_process 的过渡期，
-            // 400ms 时 /proc/<pid>/cmdline 里还没有 --token，按 token 必然扫不到。
-            // 改为 400ms 首查 + 1.6 秒复查，任一次命中或已 attach 就不报。
-            val probeToken = record.token
-            Thread {
-                try { Thread.sleep(400) } catch (_: InterruptedException) { }
-                if (findUserServicePidByToken(probeToken) >= 0 || record.isConnected) return@Thread
-                try { Thread.sleep(1_600) } catch (_: InterruptedException) { }
-                if (findUserServicePidByToken(probeToken) >= 0 || record.isConnected) return@Thread
-                LOGGER.e(
-                    "UserService 进程 exec 后 2 秒仍无对应进程（启动即崩，未进入 main）：className=%s, 参考 Lin_user_service_stderr.log",
-                    className
-                )
-            }.start()
-        } catch (e: Exception) {
-            LOGGER.e(e, "启动 UserService 进程失败")
-            removeRecord(record)
-            notifyStartFailed(callback, UserServiceConstants.ERROR_PROCESS_START_FAILED,
-                "Failed to start process: ${e.message}")
-            return null
-        }
+        // 1.1.9.3-fix10（对齐官方 UserServiceManager.addUserService）：
+        // 官方实现里 RPC 线程只做「建记录 → register(conn) → executor.execute(startUserService) → return 0」，
+        // 进程启动、命令拼装全部在单线程 executor 上跑，RPC 毫秒级返回。
+        //
+        // LinCore 原来把 setupApkObserver + generateStartCommand + exec 全压在 AIDL 线程上，而
+        // generateStartCommand → prepareSafeManagerApk 会拿跨进程文件锁并做两次全量 SHA-256
+        // （source 与 dest 各算一遍 5.6MB）。实测这段吃掉 10 秒，正好等于 AutoJS6 的
+        // SERVICE_BIND_TIMEOUT_MILLIS：客户端 10 秒等待窗口被服务端 RPC 本身占满，
+        // 于是每轮都在「服务还没 attach」时超时，跟进程启动快慢无关。
+        // 现在启动动作整体挪到独立线程，RPC 只负责把记录交出去。
+        startLaunchTask(record, apkPath, debug, use32Bit)
 
         // v6（MT 授权超时修复）：启动 UserService 进程后开启看门狗——
         // 8 秒内用户服务（MT 管理器的 Dhizuku server）未回连 attach 即记录错误，
@@ -265,8 +280,11 @@ class UserServiceManager {
                 val last = attachWarnAt[watchdogKey]
                 if (last == null || now - last > 60_000L) {
                     attachWarnAt[watchdogKey] = now
+                    // 1.1.9.3-fix11（取证）：8 秒还没 attach，同时把客户端 logcat 摘进日志，
+                    // 直接看 AutoJS6 那边 bind 是否抛异常、有没有打印 onServiceConnected。
+                    lin.server.util.ClientLogDump.dump("启动后 8 秒未附加 key=$watchdogKey")
                     LOGGER.e(
-                        "用户服务启动后 8 秒内未附加：key=%s，进程已启动=%s。服务实例本身已创建成功（上一行 addUserService 成功即为凭证），这里是该应用没有回调 attachUserService——其 UserService 适配不完整时会反复重建实例，属应用侧问题。排查见 /data/local/tmp/LinCore/Lin/log/Lin_user_service.log",
+                        "用户服务启动后 8 秒内未附加：key=%s，进程已启动=%s。服务实例本身已创建成功（上一行 addUserService 成功即为凭证），这里是该应用没有回调 attachUserService——其 UserService 适配不完整时会反复重建实例，优先按应用侧适配排查。排查见 /data/local/tmp/LinCore/Lin/log/Lin_user_service.log",
                         watchdogKey, rec.started
                     )
                 } else {
@@ -289,6 +307,72 @@ class UserServiceManager {
         }.start()
 
         return token
+    }
+
+    /**
+     * 1.1.9.3-fix10：进程启动的全套动作（APK 变化观察、命令拼装、安全 APK 准备、exec）放到独立线程。
+     *
+     * 对齐官方 `UserServiceManager.addUserService`：RPC 线程只做记录登记，重的 IO 一律不在
+     * binder 线程上跑。原来这一段同步执行时，`generateStartCommand` → `prepareSafeManagerApk`
+     * 会拿跨进程文件锁 + 对 source/dest 各做一次全量 SHA-256，实测耗掉 10 秒；而 AutoJS6 的
+     * `SERVICE_BIND_TIMEOUT_MILLIS` 正好是 10 秒，客户端等待窗口被 RPC 本身吃满，必然超时。
+     */
+    private fun startLaunchTask(
+        record: UserServiceRecord,
+        apkPath: String,
+        debug: Boolean,
+        use32Bit: Boolean
+    ) {
+        Thread {
+            try {
+                runCatching { setupApkObserver(record, apkPath) }
+                    .onFailure { LOGGER.w(it, "注册 APK 变化观察失败: %s", record.className) }
+
+                val cmd = generateStartCommand(record, apkPath, debug, use32Bit)
+                LOGGER.i("启动 UserService: %s", record.className)
+
+                // 用户服务进程启动后要经 Manager 的 Lin Provider 回传 service binder。
+                // Manager 常是刚被 Provider call 拉起的冷进程，此时 Lin.binder 还没注入，
+                // 回传会失败、进程直接退出。exec 之前主动补发一次 Binder，让回传链路一启动就可用。
+                runCatching {
+                    val managerUid = PackageManagerCompat.getApplicationInfo(
+                        ServerConstants.MANAGER_APPLICATION_ID, 0, 0
+                    )?.uid
+                    if (managerUid != null) {
+                        lin.server.BinderSender.resendBinderToUid(managerUid)
+                    }
+                }.onFailure {
+                    LOGGER.w(it, "启动前补发 Manager Binder 失败")
+                }
+
+                Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd))
+                record.started = true
+
+                // v7/v11 启动即崩留痕：exec 只代表 shell 接受命令，子进程可能在 app_process
+                // 加载类之前就退出。400ms 首查 + 1.6 秒复查，任一次命中或已 attach 就不报。
+                val probeToken = record.token
+                try { Thread.sleep(400) } catch (_: InterruptedException) { }
+                if (findUserServicePidByToken(probeToken) < 0 && !record.isConnected) {
+                    try { Thread.sleep(1_600) } catch (_: InterruptedException) { }
+                    if (findUserServicePidByToken(probeToken) < 0 && !record.isConnected) {
+                        LOGGER.e(
+                            "UserService 进程 exec 后 2 秒仍无对应进程（启动即崩，未进入 main）：className=%s, 参考 Lin_user_service_stderr.log",
+                            record.className
+                        )
+                    }
+                }
+            } catch (e: Throwable) {
+                LOGGER.e(e, "启动 UserService 进程失败")
+                removeRecord(record)
+                notifyStartFailed(
+                    record.callback, UserServiceConstants.ERROR_PROCESS_START_FAILED,
+                    "Failed to start process: ${e.message}"
+                )
+            }
+        }.apply {
+            isDaemon = true
+            name = "LinUserServiceLaunch-${record.token.take(8)}"
+        }.start()
     }
 
     /** v7：按命令行的 token 定位用户服务进程，返回 pid；找不到返回 -1。 */
@@ -412,7 +496,22 @@ class UserServiceManager {
         val fallbackSource = PackageManagerCompat.getApplicationInfo(
             ServerConstants.MANAGER_APPLICATION_ID, 0, 0
         )?.sourceDir ?: ""
-        val preparedPath = prepareSafeManagerApk(fallbackSource)
+        // 1.1.9.3-fix11（启动耗时）：安全 APK 已就位就直接用，绝不在启动路径上重算哈希。
+        // 原来无条件调 prepareSafeManagerApk，它要对 source/dest 各算一次 5.6MB 全量 SHA-256
+        // 并抢一次跨进程文件锁，实测占掉 10 秒 —— 等于客户端整个 SERVICE_BIND_TIMEOUT_MILLIS。
+        // 缓存刷新交给 warmUpManagerApkCache（服务启动 / 包变更时）。
+        val cachedSafeApk = safeApkPath()
+        val preparedPath = if (isReadableApk(cachedSafeApk)) {
+            cachedSafeApk
+        } else {
+            val prepareStartedAt = System.currentTimeMillis()
+            prepareSafeManagerApk(fallbackSource).also {
+                LOGGER.i(
+                    "安全 APK 首次准备耗时 %d ms（之后走缓存快路径）",
+                    System.currentTimeMillis() - prepareStartedAt
+                )
+            }
+        }
         // 拿到路径到真正 spawn 之间还有窗口：另一个进程可能正在重建安全目录、或属主自愈把
         // Lin_safe.apk 删了重拷。这里当场复检一次，不可读就退回管理器自己的 base.apk。
         // 宁可让 classpath 暴露真实安装路径，也不能让 app_process 带着一个不存在的 classpath
@@ -448,20 +547,28 @@ class UserServiceManager {
         false
     }
 
-    /** 取安全 APK 的跨进程文件锁。取不到只降级为进程内互斥，不阻断启动。 */
+    /** 取安全 APK 的跨进程文件锁。主路径建不出锁文件时退到 /data/local/tmp 一级，仍失败只降级为进程内互斥。 */
     private fun acquireCrossProcessLock(): java.io.RandomAccessFile? {
-        var raf: java.io.RandomAccessFile? = null
-        return try {
-            File(CROSS_LOCK_PATH).parentFile?.mkdirs()
-            val handle = java.io.RandomAccessFile(CROSS_LOCK_PATH, "rw")
-            raf = handle
-            handle.channel.lock()
-            handle
-        } catch (e: Throwable) {
-            LOGGER.w(e, "获取安全 APK 跨进程锁失败，降级为进程内互斥")
-            runCatching { raf?.close() }
-            null
+        val candidates = arrayOf(
+            "${safeRoot()}/$CROSS_LOCK_FILE_NAME",
+            CROSS_LOCK_FALLBACK
+        )
+        var lastError: Throwable? = null
+        for (path in candidates) {
+            var raf: java.io.RandomAccessFile? = null
+            try {
+                File(path).parentFile?.mkdirs()
+                val handle = java.io.RandomAccessFile(path, "rw")
+                raf = handle
+                handle.channel.lock()
+                return handle
+            } catch (e: Throwable) {
+                lastError = e
+                runCatching { raf?.close() }
+            }
         }
+        LOGGER.w(lastError, "获取安全 APK 跨进程锁失败，降级为进程内互斥")
+        return null
     }
 
     /** close 会顺带释放该 channel 上的全部 FileLock。 */
@@ -476,13 +583,13 @@ class UserServiceManager {
         // 各自持有一份 UserServiceManager 实例，彼此看不见。没有这把锁时，一边在 Os.rename
         // 原子覆盖、另一边在 ensureSafeDir 按属主漂移重建目录，就会出现「路径刚算好、
         // spawn 时文件已被删」的窗口（2026-12-22 04:43 tombstone_05 就是踩在这里）。
-        // 锁文件放在 SAFE_APK_DIR 的上级，不随安全目录重建被一起删掉。
+        // 锁文件放在安全根目录下，不随 Apk 子目录重建被一起删掉；根目录不可写时自动退到 tmp 一级。
         val crossLock = acquireCrossProcessLock()
         try {
             val sourceFile = File(sourcePath)
             checkSafePath(sourceFile, directory = false, expectedMode = null, checkOwner = false)
 
-            val safeDir = File(SAFE_APK_DIR)
+            val safeDir = File(safeRoot())
             ensureSafeDir(safeDir)
 
             deleteOwnedFile(File(LEGACY_SAFE_APK_PATH))
@@ -490,7 +597,7 @@ class UserServiceManager {
             deleteOwnedFile(File(LEGACY_V1_SAFE_APK_PATH))
             deleteOwnedDir(File(LEGACY_V1_SAFE_APK_DIR))
 
-            val destFile = File(SAFE_APK_PATH)
+            val destFile = File(safeApkPath())
             val existingDest = lstatOrNull(destFile)
             if (existingDest != null) {
                 // 先只校验类型/链接，属主不在此强校验：身份轮换后旧 APK 可能属主漂移。
@@ -510,12 +617,17 @@ class UserServiceManager {
                 }
             }
 
-            val sourceDigest = sha256(sourceFile)
+            // 1.1.9.3-fix11（启动耗时）：快路径 —— dest 长度与 mtime 都和 source 一致时直接判未变，
+            // 不再做两次全量 SHA-256。哈希只在两者不一致、需要真正复制时才用。
+            // 原来每次都无条件 sha256(source) + sha256(dest)，实测这一段落在一个 UserService
+            // 启动路径上要 10 秒，与 AutoJS6 的 SERVICE_BIND_TIMEOUT_MILLIS 正好撞满。
+            val sourceLength = sourceFile.length()
+            val sourceMtime = sourceFile.lastModified()
             val needsUpdate = run {
                 if (lstatOrNull(destFile) == null) return@run true
-                if (destFile.length() != sourceFile.length()) return@run true
-                // 长度一致再比对内容哈希；mtime 随安装/拷贝被归一，不可靠，不作为判据。
-                sha256(destFile) != sourceDigest
+                if (destFile.length() != sourceLength) return@run true
+                if (destFile.lastModified() == sourceMtime) return@run false
+                sha256(destFile) != sha256(sourceFile)
             }
             if (needsUpdate) {
                 val tempFile = File(safeDir, ".Lin_safe.apk.tmp-${Process.myPid()}")
@@ -533,7 +645,7 @@ class UserServiceManager {
                     }
                     Os.chmod(tempFile.absolutePath, FILE_MODE)
                     checkSafePath(tempFile, directory = false, expectedMode = FILE_MODE)
-                    check(MessageDigest.isEqual(sourceDigest, sha256(tempFile))) {
+                    check(MessageDigest.isEqual(sha256(sourceFile), sha256(tempFile))) {
                         "临时 APK SHA-256 校验失败"
                     }
                     Os.rename(tempFile.absolutePath, destFile.absolutePath)
@@ -574,11 +686,11 @@ class UserServiceManager {
             deleteOwnedDir(File(LEGACY_SAFE_APK_DIR))
             deleteOwnedFile(File(LEGACY_V1_SAFE_APK_PATH))
             deleteOwnedDir(File(LEGACY_V1_SAFE_APK_DIR))
-            val safeDir = File(SAFE_APK_DIR)
+            val safeDir = File(safeRoot())
             val stat = lstatOrNull(safeDir)
             if (stat != null && !OsConstants.S_ISLNK(stat.st_mode) &&
                 OsConstants.S_ISDIR(stat.st_mode) && stat.st_uid == Process.myUid()) {
-                deleteOwnedFile(File(SAFE_APK_PATH))
+                deleteOwnedFile(File(safeApkPath()))
                 safeDir.listFiles()
                     ?.filter { it.name.startsWith(".Lin_safe.apk.tmp-") }
                     ?.forEach(::deleteOwnedFile)
@@ -592,13 +704,13 @@ class UserServiceManager {
     /**
      * 确保安全 APK 目录存在、属主为当前进程、权限 0700。
      * 目录可能在 root/shell 身份轮换后属主漂移：先尝试 chown 到当前 uid；
-     * 无权限时在「路径固定为 SAFE_APK_DIR、非符号链接、确为目录」前提下删除重建；
+     * 无权限时在「路径固定为 safeRoot()、非符号链接、确为目录」前提下删除重建；
      * 仍失败抛错，由 prepareSafeManagerApk 外层回退到原 APK 路径。
      */
     private fun ensureSafeDir(safeDir: File) {
         val stat = lstatOrNull(safeDir)
         if (stat == null) {
-            check(safeDir.mkdirs()) { "无法创建安全 APK 目录" }
+            check(safeDir.mkdirs()) { "无法创建安全 APK 目录: ${safeDir.absolutePath}（当前身份 uid=${Process.myUid()}）" }
         } else {
             check(!OsConstants.S_ISLNK(stat.st_mode)) { "拒绝符号链接: ${safeDir.absolutePath}" }
             check(OsConstants.S_ISDIR(stat.st_mode)) { "路径类型错误: ${safeDir.absolutePath}" }
@@ -611,7 +723,7 @@ class UserServiceManager {
                     LOGGER.w(e, "安全目录属主漂移，chown 失败，尝试重建: %s", safeDir.absolutePath)
                 }
                 if (!repaired) {
-                    check(safeDir.absolutePath == SAFE_APK_DIR) { "安全目录路径异常: ${safeDir.absolutePath}" }
+                    check(safeDir.absolutePath == safeRoot()) { "安全目录路径异常: ${safeDir.absolutePath}" }
                     check(safeDir.deleteRecursively()) { "无法清理属主漂移的安全目录" }
                     check(safeDir.mkdirs()) { "无法重建安全 APK 目录" }
                 }

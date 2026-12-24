@@ -129,29 +129,120 @@ object ServerBootstrap {
         try {
             val myPid = Process.myPid()
             val myStart = procStartTime(myPid)
-            val procDir = File("/proc")
             if (myStart == null) {
                 LOGGER.w("无法读取自身 starttime，跳过残留清理（避免误杀并发新实例）")
                 return
             }
+            recordSelfPid(myPid, myStart)
+
+            // 候选来源两条，命中任一即列为待清理：
+            //  A) 扫 /proc 按进程名命中（cmdline 首段优先，comm 兜底）
+            //  B) 读启动台账（cmdline / comm 都读不到时的最后兜底）
+            val candidates = LinkedHashMap<Int, Long?>()   // pid -> 台账登记的 starttime（有则用于防 pid 复用）
+            for ((pid, st) in readPidLedger()) if (pid != myPid) candidates[pid] = st
+
+            var scanned = 0
+            var byName = 0
+            runCatching {
+                File("/proc").listFiles()?.forEach { entry ->
+                    val pid = entry.name.toIntOrNull() ?: return@forEach
+                    if (pid == myPid) return@forEach
+                    scanned++
+                    if (isServerProcess(pid)) {
+                        byName++
+                        if (!candidates.containsKey(pid)) candidates[pid] = null
+                    }
+                }
+            }
+
             var killed = 0
-            for (entry in procDir.listFiles() ?: return) {
-                val pid = entry.name.toIntOrNull() ?: continue
+            for ((pid, ledgerStart) in candidates) {
                 if (pid == myPid) continue
                 try {
-                    val comm = File(entry, "comm").readText().trim()
-                    if (comm != SERVER_NAME_LIN && comm != SERVER_NAME_LEGACY) continue
-                    val otherStart = procStartTime(pid)
-                    // starttime 读不到时保守跳过；相同/更晚的是同批新实例，不杀。
-                    if (otherStart == null || otherStart >= myStart) continue
+                    val otherStart = procStartTime(pid) ?: continue
+                    // 台账登记过 starttime 的必须一致才杀：防 pid 复用到无关进程上。
+                    if (ledgerStart != null && ledgerStart != otherStart) continue
+                    // 只杀启动时间早于自身的旧实例；同批并发、starttime 相同或更晚的一律保留（#235）。
+                    if (otherStart >= myStart) continue
                     Process.killProcess(pid)
                     killed++
                     LOGGER.i("已清理旧服务端进程 PID=%d（starttime=%d，自身=%d）", pid, otherStart, myStart)
                 } catch (_: Throwable) {
                 }
             }
-            LOGGER.i("残留清理完成：保留 PID=%d，清理旧实例 %d 个", myPid, killed)
-        } catch (_: Throwable) {
+
+            // 核验：killProcess 在 EPERM 下是静默失败，隔一拍回读确认真的没了。
+            if (killed > 0) {
+                try {
+                    Thread.sleep(120)
+                } catch (_: InterruptedException) {
+                }
+                val survivors = candidates.keys.filter { it != myPid && procStartTime(it) != null }
+                if (survivors.isNotEmpty()) {
+                    LOGGER.w("旧服务端未清理掉：%s（身份不同或无权限时需 root 收）", survivors.joinToString(","))
+                }
+            }
+
+            LOGGER.i(
+                "残留清理完成：保留 PID=%d，扫描 %d，按名命中 %d，清理 %d",
+                myPid, scanned, byName, killed
+            )
+            trimPidLedger()
+        } catch (t: Throwable) {
+            LOGGER.w("残留清理异常: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    /**
+     * 是否本服务端进程（现名 Lin_server / 旧名 Stellar_server）。
+     *
+     * #344 根因：旧实现按 /proc/<pid>/comm 比对名字，这条路永远不成立 ——
+     * app_process 的 Process.setArgV0("Lin_server") 只改 argv[0]（即 cmdline），
+     * 主线程的 comm 恒为 "main"。真机取证（12-24 12:21）：11459 / 26543 / 29622
+     * 三个实例并存，全部 comm=main、cmdline=Lin_server，而清理函数的日志一直是
+     * 「清理旧实例 0 个」，于是每次「重启服务」都漏一个旧进程不退出。
+     * 改为 cmdline 首段优先，comm 仅作兜底（兼容被 rename / 老命名的情况）。
+     */
+    private fun isServerProcess(pid: Int): Boolean {
+        val cmd = runCatching {
+            val b = File("/proc/$pid/cmdline").readBytes()
+            if (b.isEmpty()) null
+            else String(b, 0, minOf(b.size, 256), Charsets.UTF_8).substringBefore('\u0000')
+        }.getOrNull()
+        if (!cmd.isNullOrEmpty()) {
+            val base = cmd.substringAfterLast('/').trim()
+            if (base == SERVER_NAME_LIN || base == SERVER_NAME_LEGACY) return true
+        }
+        val comm = runCatching { File("/proc/$pid/comm").readText().trim() }.getOrNull()
+        return comm == SERVER_NAME_LIN || comm == SERVER_NAME_LEGACY
+    }
+
+    /** 启动台账：跨身份/跨权限时 /proc 名字读不到，仍能凭「pid + starttime」精确收回自己人。 */
+    private val pidLedger: File
+        get() = File("/data/local/tmp/LinCore/Lin/log/server_pids.txt")
+
+    private fun recordSelfPid(pid: Int, start: Long) {
+        runCatching {
+            val f = pidLedger
+            f.parentFile?.mkdirs()
+            f.appendText("$pid $start\n")
+        }
+    }
+
+    private fun readPidLedger(): List<Pair<Int, Long>> = runCatching {
+        pidLedger.readLines().mapNotNull { line ->
+            val p = line.trim().split(' ')
+            val pid = p.getOrNull(0)?.toIntOrNull() ?: return@mapNotNull null
+            val st = p.getOrNull(1)?.toLongOrNull() ?: return@mapNotNull null
+            pid to st
+        }
+    }.getOrDefault(emptyList())
+
+    private fun trimPidLedger() {
+        runCatching {
+            val f = pidLedger
+            if (!f.exists() || f.length() < 8192) return
+            f.writeText(f.readLines().takeLast(40).joinToString("\n", postfix = "\n"))
         }
     }
 

@@ -289,51 +289,28 @@ class HomeViewModel : ViewModel() {
     }
 
     /**
-     * 重启服务端：执行 start.sh（先拉起新进程，确认新进程存活后再清理旧进程）。
-     * 通道优先级：当前活着的 lin 服务通道（旧服务端以 shell 身份执行脚本）→ Root（su -c）。
-     * 不依赖无线调试端口 / WiFi，服务运行中即可经现有通道把服务端进程替换掉。
-     * @return true 表示脚本已执行且新服务 Binder 就绪。
+     * 重启服务端，首用「服务端自身身份」：旧服务端拉起新实例，新实例 Binder 就绪后旧实例退出，
+     * 全程不碰无线调试端口 / WiFi。只有无活服务端时才走 Root（su -c）通道。
+     * @return true 表示新服务已接管且 Binder 就绪。
      */
     private suspend fun restartViaScript(ctx: Context, sb: StringBuilder): Boolean {
-        try { Starter.writeSdcardFiles(ctx) } catch (_: Throwable) {}
-        val cmd = try { Starter.getSdcardCommand(ctx) } catch (_: Throwable) { "" }
-        if (cmd.isEmpty()) {
-            sb.append("错误：无法生成启动脚本 start.sh\n")
-            return false
-        }
-
-        sb.append("执行启动脚本（先启后停，重启服务端进程）...\n")
-        sb.append("命令: $cmd\n\n")
-        _state.update { it.copy(output = sb.toString()) }
-
         val linAlive = ShizukuManager.isLinServerRunning()
-        // #221：旧 Root(uid 0) 残留而本次非 Root 通道时，经旧 Root Binder 下发 Shell 包装命令
-        // 会被身份包装拒绝（262），Shell 也无权 kill 旧 Root 进程。
-        val rootResidual = linAlive && ShizukuManager.isRootServerRunning() &&
-            Prefs.execIdentity == ShizukuManager.ExecIdentity.SHELL
         val rooted = ShizukuManager.isRooted()
-        // #234：有 su 优先独立 su 通道——旧 Binder 通道在旧 Lin_server 进程内 fork starter，
-        // starter 杀掉旧服务端后执行上下文随旧进程销毁，新进程无法可靠 detach；su 会话独立不被连坐。
-        // 无 su 才退回旧 Binder 脚本通道尽力执行。
+
+        // 首用服务端自身身份。这条路径不读 start.sh、不需要 ADB 端口，所以既不生成脚本
+        // 也不回显命令——start.sh 只服务 root(su) 通道，以前在这里无脑先打一遍，
+        // 用户点「重启服务」看到的第一屏是 liblin.so --apk=…/pm grant 一大段跟自己
+        // 无关的命令，容易误判成「要我去开无线调试」。
         if (!rooted && linAlive) {
-            // #231/#306：无 Root 且旧服务端仍活着。
-            //
-            // 以前这里直接 return false 交给 ADB 通道。但 ADB 通道依赖无线调试端口可达，
-            // 覆盖安装/换网后端口经常探不到（真机 11:41：两轮探测全空），结果就是
-            // 「点了重启什么也不发生」——服务端一直在跑旧代码，新版本永远不生效。
-            //
-            // 改为先走服务端自重启：旧服务端(uid 2000) fork 一个 setsid+exec 的 app_process，
-            // 新进程完全脱离旧会话，由它自己的 cleanupStaleServers 收掉旧进程，
-            // 全程不碰 ADB 端口。失败再回落原来的 ADB 通道。
-            sb.append("当前无 Root：改用服务端自身身份重启（不依赖无线调试端口）...\n")
+            sb.append("正在以服务端自身身份重启（旧服务端拉起新实例，新实例就绪后旧实例退出）...\n")
             _state.update { it.copy(output = sb.toString()) }
             val selfOut = runCatching { ShizukuManager.restartViaServerSelf(ctx) }
                 .getOrElse { "服务端自重启失败：${it.javaClass.simpleName}: ${it.message}" }
             sb.append(selfOut).append('\n')
             _state.update { it.copy(output = sb.toString()) }
             if (selfOut.contains("SELF-RESTART-OK")) {
-                // 日志里出现新 PID 只代表 JVM 进了 bootstrap，binder 还没派发给管理器。
-                // 必须等到新 binder 真正可用再报成功，否则页面会先闪「已启动」再掉回未运行。
+                // Binder 换代只代表 JVM 已进 bootstrap，再等一次绑定就绪，
+                // 避免页面先闪「已启动」再掉回未运行。
                 val bound = ShizukuManager.waitForLinBinder(15_000)
                 sb.append(if (bound) "新服务端 Binder 已就绪\n" else "新服务端进程已起，但 15 秒内 Binder 未就绪\n")
                 _state.update { it.copy(output = sb.toString()) }
@@ -342,22 +319,43 @@ class HomeViewModel : ViewModel() {
             sb.append("服务端自重启未成功，改走无线调试（ADB）通道重启...\n")
             _state.update { it.copy(output = sb.toString()) }
             return false
-        } else if (rooted) {
-            if (rootResidual) {
-                sb.append("检测到旧 Root 残留服务，Shell 通道无法停止；改用 Root(su) 通道清除并重启...\n\n")
-            } else {
-                sb.append("已检测到 su，自重启走独立 Root 通道，避免旧进程树被杀连坐...\n\n")
-            }
-            val out = ShizukuManager.startService(
-                ctx,
-                downgradeToShell = ShizukuManager.serverIdentity() == ShizukuManager.ExecIdentity.SHELL
-            )
-            sb.append(out).append('\n')
-            _state.update { it.copy(output = sb.toString()) }
-        } else {
+        }
+
+        if (!rooted) {
             sb.append("脚本执行通道不可用：服务通道已断开且未检测到 Root。\n")
+            _state.update { it.copy(output = sb.toString()) }
             return false
         }
+
+        // 以下只有 root(su) 通道，才需要 start.sh 预演与下发。
+        try { Starter.writeSdcardFiles(ctx) } catch (_: Throwable) {}
+        val cmd = try { Starter.getSdcardCommand(ctx) } catch (_: Throwable) { "" }
+        if (cmd.isEmpty()) {
+            sb.append("错误：无法生成启动脚本 start.sh\n")
+            _state.update { it.copy(output = sb.toString()) }
+            return false
+        }
+        sb.append("执行启动脚本（先启后停，重启服务端进程）...\n")
+        sb.append("命令: $cmd\n\n")
+        _state.update { it.copy(output = sb.toString()) }
+
+        // #221：旧 Root(uid 0) 残留而本次非 Root 通道时，经旧 Root Binder 下发 Shell 包装命令
+        // 会被身份包装拒绝（262），Shell 也无权 kill 旧 Root 进程。
+        val rootResidual = linAlive && ShizukuManager.isRootServerRunning() &&
+            Prefs.execIdentity == ShizukuManager.ExecIdentity.SHELL
+        // #234：su 会话独立，不被旧进程树连坐；旧 Binder 通道在旧 Lin_server 内 fork starter，
+        // starter 杀掉旧服务端后执行上下文随旧进程销毁，新进程无法可靠 detach。
+        if (rootResidual) {
+            sb.append("检测到旧 Root 残留服务，Shell 通道无法停止；改用 Root(su) 通道清除并重启...\n\n")
+        } else {
+            sb.append("已检测到 su，自重启走独立 Root 通道，避免旧进程树被杀连坐...\n\n")
+        }
+        val out = ShizukuManager.startService(
+            ctx,
+            downgradeToShell = ShizukuManager.serverIdentity() == ShizukuManager.ExecIdentity.SHELL
+        )
+        sb.append(out).append('\n')
+        _state.update { it.copy(output = sb.toString()) }
 
         runCatching { ShizukuManager.notifyServiceStateChanged(ctx) }
         return ShizukuManager.waitForLinBinder(12_000) || ShizukuManager.isRunningCompat()
@@ -380,6 +378,19 @@ class HomeViewModel : ViewModel() {
                 if (restarted) {
                     sb.append("\nWaiting for service...\n")
                     sb.append("Service started ✓\n")
+                    _state.update { it.copy(output = sb.toString()) }
+                    refresh(ctx, includeCount = true)
+                    _state.update { it.copy(starting = false) }
+                    return@launch
+                }
+                // 服务端还在应答 = 只是没换成新实例。此时切无线调试毫无意义：
+                // 那条通道要先配对、再探本地端口，而这里根本不需要 ADB。
+                // 旧实现会往下空打 7 轮「未检测到可用端口」，把用户引到错误方向，
+                // 而且按钮会一直停在「启动中...」。
+                if (ShizukuManager.isLinServerRunning()) {
+                    sb.append("\n重启未生效：服务端仍在运行（旧实例）。\n")
+                    sb.append("已跳过无线调试通道——它要求先配对且端口可达，与服务端自重启无关。\n")
+                    sb.append("请再点一次「重启服务」；若连续失败，请回传「诊断日志」。\n")
                     _state.update { it.copy(output = sb.toString()) }
                     refresh(ctx, includeCount = true)
                     _state.update { it.copy(starting = false) }
