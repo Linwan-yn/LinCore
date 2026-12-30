@@ -272,6 +272,13 @@ class StrongKeepAliveService : Service() {
                         dismissRecoveryGuide()
                         return@launch
                     }
+                    // 从未成功启动过（刚装完、没配对也没点过启动）：这不是故障，
+                    // 恢复必然失败，别推「服务端恢复失败」。
+                    if (!ShizukuManager.hasServiceEverStarted(context)) {
+                        DiagnosticLog.append("[强力保活] ${intent.action} 探活：从未成功启动过，静默等待用户操作")
+                        return@launch
+                    }
+                    ShizukuManager.markServiceEverStarted(context)
                     // 启动宽限：刚发过启动请求时 binder 可能还没 ready，先别判失败
                     if (ShizukuManager.msSinceStartRequest(context) < START_GRACE_MS) return@launch
                     val now = System.currentTimeMillis()
@@ -306,7 +313,7 @@ class StrongKeepAliveService : Service() {
                 try {
                     // 90bb：保活开启即执行无障碍心跳，不再依赖 accessibilityBoot 开关——
                     // 「无障碍自启」只控制开机唤醒序列；保活心跳负责对抗系统强杀，二者独立。
-                    if (Prefs.strongKeepAlive) {
+                    if (Prefs.accessibilityGuard) {
                         ensureAccessibilityEnabled()
                         // 常态巡检（15s 一次，很轻）：服务端在跑就把「恢复失败」文案与
                         // 引导条纠正回来。:guard 与主进程各判各的，本服务可能一直没被
@@ -325,30 +332,21 @@ class StrongKeepAliveService : Service() {
     }
 
     private fun ensureAccessibilityEnabled() {
-        val serviceName = packageName + "/moe.shizuku.privileged.api.core.LinAccessibilityService"
-        val current = runCatching {
-            Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-        }.getOrNull() ?: ""
-        val services = current.split(":")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && it != "null" }
-            .toMutableSet()
-        if (services.contains(serviceName)) return
-        services.add(serviceName)
-        runCatching {
-            Settings.Secure.putString(
-                contentResolver,
-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                services.joinToString(":")
-            )
-            Settings.Secure.putString(contentResolver, "accessibility_enabled", "1")
-            Log.i(TAG, "无障碍服务被系统关闭，已自动回写恢复（追加模式，保留其他服务）")
-            // N3：回写恢复后推一条提示通知，便于用户察觉系统曾干预无障碍
-            showAccessibilityRestoredNotification()
-            // UI 联动：恢复成功 → 广播通知前台刷新状态（首页状态卡立即显示最新状态）
-            runCatching {
-                sendBroadcast(Intent(ShizukuManager.ACTION_SERVICE_STATE_CHANGED).setPackage(packageName))
+        when (AccessibilityGuard.ensure(this)) {
+            AccessibilityGuard.Result.RESTORED -> {
+                Log.i(TAG, "无障碍服务被系统关闭，已自动回写恢复（追加模式，保留其他服务）")
+                // N3：回写恢复后推一条提示通知，便于用户察觉系统曾干预无障碍
+                showAccessibilityRestoredNotification()
+                // UI 联动：恢复成功 → 广播通知前台刷新状态（首页状态卡立即显示最新状态）
+                runCatching {
+                    sendBroadcast(Intent(ShizukuManager.ACTION_SERVICE_STATE_CHANGED).setPackage(packageName))
+                }
             }
+            AccessibilityGuard.Result.NO_PERMISSION -> {
+                // 已由 AccessibilityGuard 写诊断日志；这里不刷通知，避免每次心跳都弹。
+                Log.w(TAG, "无障碍回写失败：缺少 WRITE_SECURE_SETTINGS，需先成功激活一次服务端")
+            }
+            AccessibilityGuard.Result.ALREADY_OK -> Unit
         }
     }
 
@@ -367,6 +365,10 @@ class StrongKeepAliveService : Service() {
                             dismissRecoveryGuide()
                             return@launch
                         }
+                        if (!ShizukuManager.hasServiceEverStarted(this@StrongKeepAliveService)) {
+                            DiagnosticLog.append("[强力保活] 心跳：从未成功启动过，静默等待用户操作")
+                            return@launch
+                        }
                         if (ShizukuManager.msSinceStartRequest(this@StrongKeepAliveService) < START_GRACE_MS) return@launch
                         val now = System.currentTimeMillis()
                         if (now - lastRestartAt < RESTART_COOLDOWN_MS) return@launch
@@ -383,6 +385,7 @@ class StrongKeepAliveService : Service() {
                         }
                     } else {
                         // 心跳到点，服务本来就在跑：纠正可能残留的失败态通知。
+                        ShizukuManager.markServiceEverStarted(this@StrongKeepAliveService)
                         dismissRecoveryGuide()
                         refreshForeground("LinCore", "强力保活运行中，服务端已就绪")
                     }

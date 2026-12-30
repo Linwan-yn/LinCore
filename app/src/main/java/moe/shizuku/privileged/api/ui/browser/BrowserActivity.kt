@@ -678,6 +678,29 @@ private class LinModuleJsBridge(
     private val moduleDir: File
 ) {
     private val moduleId: String = moduleDir.name
+
+    /**
+     * 桥命令的工作目录前缀（fix35）。
+     *
+     * 模块 WebUI 里的相对路径（`freezer_report.sh`、`scripts/xxx`、`config/`）指向的是模块
+     * **自己部署出来**的运行目录，不是包内原始文件所在的运行时副本：
+     * 真·Magisk 模块的脚本会按 `id -u` 分家 —— root 铺 `/data/local/tmp/<id>`、
+     * 非 root 铺 `/data/local/tmp/<id>.<uid>`。fix34 把桥固定 cd 到运行时副本后，
+     * 页面能找到 module.prop/自检基础项（BRIDGE_OK / DIR_OK），但
+     * freezer_report.sh、冻结引擎脚本、config 目录这些都「无输出」——因为它们只在部署目录里。
+     *
+     * 所以这里在 shell 内按顺序挑第一个存在的目录，App 侧不做任何 stat
+     * （`/data/local/tmp` 属 shell，App 连目录都过不去）。顺序按模块自己的惯例：
+     * `<id>.<uid>` → `<id>` → 运行时副本。
+     */
+    private val workDirPrelude: String by lazy {
+        val rt = moduleDir.absolutePath
+        val dep = "/data/local/tmp/$moduleId"
+        "d='$rt'; " +
+            "u=\$(id -u 2>/dev/null || echo 2000); " +
+            "for c in '$dep.\$u' '$dep'; do [ -d \"\$c\" ] && d=\"\$c\" && break; done; " +
+            "cd \"\$d\""
+    }
     // 模块 WebUI 命令执行线程池。原来是单线程（假设 WebUI 串行调用），实测不行：
     // 页面里的状态轮询（freezer_report / svc_status / 内存概览）会长时间占住唯一线程，
     // 这时候点深色开关，它的配置读写只能排在后面，界面表现为「点了半天不动、开关不翻」。
@@ -770,7 +793,7 @@ private class LinModuleJsBridge(
                     // P1-1 修复：命令锁定在模块目录上下文执行（与 KernelSU WebUI 语义一致），
                     // 防止页面命令依赖/影响全局路径
                     // { ... } 包一层：多行命令按块执行，$? 取的是整块的状态
-                    val scopedCmd = "cd '${moduleDir.absolutePath}' && { $cmd\n}; __lin_rc=\$?; echo \"$rcMark\$__lin_rc\""
+                    val scopedCmd = "$workDirPrelude && { $cmd\n}; __lin_rc=\$?; echo \"$rcMark\$__lin_rc\""
                     // 有 root 就显式以 root 执行：这类模块的脚本会按 `id -u` 分家
                     // （root 用 /data/local/tmp/<id>，非 root 用 <id>.<uid>），
                     // 安装阶段是以 root 铺的运行时目录，这里若落到 shell(2000) 会去读
@@ -879,7 +902,7 @@ private class LinModuleJsBridge(
             try {
                 runBlocking {
                     val r = ShizukuManager.runCommandStreamingEx(
-                        "cd '${moduleDir.absolutePath}' && { $cmd\n}; __lin_rc=\$?; echo \"__LIN_RC__:\$__lin_rc\"",
+                        "$workDirPrelude && { $cmd\n}; __lin_rc=\$?; echo \"__LIN_RC__:\$__lin_rc\"",
                         identity = if (ShizukuManager.isRooted())
                             ShizukuManager.ExecIdentity.ROOT
                         else ShizukuManager.ExecIdentity.AUTO,
@@ -910,7 +933,7 @@ private class LinModuleJsBridge(
     fun execSync(cmd: String): String {
         return try {
             // P1-1 修复：命令锁定在模块目录上下文执行
-            runBlocking { ShizukuManager.runCommand("cd '${moduleDir.absolutePath}' && $cmd") }
+            runBlocking { ShizukuManager.runCommand("$workDirPrelude && $cmd") }
         } catch (e: Throwable) {
             "错误: ${e.message}"
         }

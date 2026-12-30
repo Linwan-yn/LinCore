@@ -40,12 +40,9 @@ android {
         // 1.1.6 取证修补：服务端日志抓取对齐新目录 runtime/launch、诊断日志补内部回落、取证脚本放宽桥接 tag 过滤
         // 1.1.9：versionCode 取上传当天年月日；versionName 跟随指定版本，不擅自递增
         // 1.1.9.3：UserService 记录按 launchId 隔离（修 AutoJS6 每 53ms 断连/30s 自杀循环）；
-        //          IRemoteProcess 事务码恢复隐式 1..8（显式 =N 会让整份接口错位一位）；
-        //          进程 destroy 时机与 fd 收尾（先等 stdin 搬完、轮询 exitValue、释放全部 pipe）；
-        //          安全 APK 根目录可写性探测 + 降级（修 74 次 lock EACCES）；
-        //          旧实例清理按 cmdline + starttime 台账；重启服务改 Binder 换代判定并首用服务端自身身份
-        versionCode = 20261224
-        versionName = "1.1.9.3"
+        //          安全 APK 根目录可写性探测 + 降级（修 74 次 lock EACCES）
+        versionCode = 20261230
+        versionName = "1.1.9.4"
         // 体积优化：仅保留 64 位 ABI（现代设备均为 arm64），只保留简体中文资源
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -70,6 +67,14 @@ android {
             storePassword = lp.getProperty("keystore.storePassword", "")
             keyAlias = lp.getProperty("keystore.keyAlias", "shizuku-deepmod")
             keyPassword = lp.getProperty("keystore.keyPassword", "")
+            // 1.1.9.4：补齐签名方案。此前只产出 v2，vivo / OriginOS 等严格校验的 ROM
+            // 会以「签名方案不完整」拒装或报签名异常（同 Neko 3.3.1 修的问题）。
+            // v1 供老校验链、v2/v3 供 Android 7+，签名身份与 keystore 不变，
+            // 老用户仍可覆盖安装；v4 需要额外 .idsig 文件，分发不便，不开。
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+            enableV4Signing = false
         }
     }
 

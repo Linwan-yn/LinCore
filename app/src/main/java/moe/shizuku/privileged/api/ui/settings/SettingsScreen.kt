@@ -161,6 +161,7 @@ fun SettingsScreen(
     // 90bt：TCP 模式真实执行中（防重复点击/连击）
     var tcpBusy by remember { mutableStateOf(false) }
     var autoPair by remember { mutableStateOf(Prefs.autoPairEnabled) }
+    var a11yGuard by remember { mutableStateOf(Prefs.accessibilityGuard) }
     var autoWirelessBoot by remember { mutableStateOf(Prefs.autoWirelessBoot) }
     // 新增功能开关状态
     var bootMode by remember { mutableStateOf(Prefs.bootMode) }
@@ -658,6 +659,61 @@ fun SettingsScreen(
                 Prefs.tileFeedbackEnabled = it
             }
         )
+        Spacer(modifier = Modifier.height(12.dp))
+        // 无障碍保护器：系统强杀 / 省电回收 / 厂商清理后，自动把本服务补回系统启用列表。
+        // 与「自动化配对」同组——两者都依赖无障碍在线，保护器负责把它捞回来。
+        val a11yRunning = moe.shizuku.privileged.api.core.AccessibilityGuard.isRunning()
+        val a11yInList = moe.shizuku.privileged.api.core.AccessibilityGuard.isEnabledInSettings(ctx)
+        val a11yNoPerm = Prefs.a11yNoPermission
+        SettingToggle(
+            title = "无障碍保护",
+            subtitle = "被系统关闭后自动重新启用，保障自动配对与开机唤醒不失效",
+            checked = a11yGuard,
+            icon = Icons.Filled.Shield,
+            onCheckedChange = {
+                a11yGuard = it
+                Prefs.accessibilityGuard = it
+                if (it) {
+                    // 立刻尝试一次（单次 Settings 读写，成本很低），让下面的状态行马上反映结果
+                    runCatching { moe.shizuku.privileged.api.core.AccessibilityGuard.ensure(ctx) }
+                }
+            }
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        // 状态行四态如实显示：包括「缺少写权限」，不给用户一个假的「已保护」。
+        val a11yStateText = when {
+            a11yNoPerm -> "缺少写权限：需先成功激活一次服务端，才能自动恢复"
+            a11yRunning -> "保护中：无障碍服务运行中"
+            a11yInList -> "保护中：已在系统启用列表，等待系统绑定"
+            else -> "未启用：无障碍服务不在系统列表里，打开上方开关可尝试补回"
+        }
+        val a11yStateColor = when {
+            a11yNoPerm || (!a11yRunning && !a11yInList) -> MaterialTheme.colorScheme.error
+            a11yRunning -> MaterialTheme.colorScheme.primary
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
+        Text(
+            a11yStateText,
+            modifier = Modifier.padding(horizontal = 4.dp),
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = a11yStateColor
+        )
+        if (Prefs.a11yRestoreCount > 0) {
+            val lastAt = Prefs.a11yLastRestoreAt
+            val lastText = if (lastAt > 0L) {
+                java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                    .format(java.util.Date(lastAt))
+            } else "—"
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                "已被系统关闭 ${Prefs.a11yRestoreCount} 次，均已自动恢复（最近 $lastText）",
+                modifier = Modifier.padding(horizontal = 4.dp),
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         Spacer(modifier = Modifier.height(12.dp))
         // 90ah：自动化配对开关（默认开）——无障碍服务读取系统配对弹窗 6 位码自动完成配对
         SettingToggle(

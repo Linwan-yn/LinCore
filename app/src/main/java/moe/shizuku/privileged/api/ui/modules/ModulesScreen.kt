@@ -159,6 +159,8 @@ fun ModulesScreen(onEditScript: (String?) -> Unit) {
     var scripts by remember { mutableStateOf(emptyList<ScriptItem>()) }
     var linModules by remember { mutableStateOf(emptyList<LinModuleItem>()) }
     var loading by remember { mutableStateOf(true) }
+    // 服务是否就绪：插件页顶部状态条据此显示「已就绪 / 未连接」
+    var serviceReady by remember { mutableStateOf(ShizukuManager.isRunningCompat()) }
 
     // 安装弹窗状态（66 轮：安装页逐步日志 + 失败弹窗）
     var installVisible by remember { mutableStateOf(false) }
@@ -182,9 +184,11 @@ fun ModulesScreen(onEditScript: (String?) -> Unit) {
             // 保证模块页打开即显示正确开关状态（更新后默认关闭，手动打开才正常运行）
             ModuleStore.checkModulesUpdated(ctx)
             val m = ModuleStore.listModules(ctx)
+            val ready = ShizukuManager.isRunningCompat()
             withContext(Dispatchers.Main) {
                 scripts = s
                 linModules = m
+                serviceReady = ready
                 loading = false
             }
         }
@@ -412,6 +416,7 @@ fun ModulesScreen(onEditScript: (String?) -> Unit) {
                     LinModulesTab(
                         modules = linModules,
                         loading = loading,
+                        serviceReady = serviceReady,
                         onToggle = { m, on ->
                             // Lin 模块开关 = 状态 + 引擎统一执行：后台执行 #on 块 / stop.sh，
                             // 输出进终端任务面板；完成后结果持久化并回显到卡片
@@ -438,7 +443,7 @@ fun ModulesScreen(onEditScript: (String?) -> Unit) {
                             // 运行按钮：后台执行 run.sh 全文（一次性模块），完成后结果回显到卡片
                             scope.launch(Dispatchers.IO) {
                                 val uiScript = ModuleStore.moduleActionScript(ctx, m.id)
-                                    .ifBlank { "echo 模块缺少 run.sh / service.sh" }
+                                    .ifBlank { "echo 模块缺少可执行入口（没有 run.sh / service.sh / action.sh）" }
                                 withContext(Dispatchers.Main) {
                                     launchBackground("运行: ${m.name}", uiScript, source = "模块", logTag = m.id) { output, _ ->
                                         ModuleStore.saveModuleResult(ctx, m.id, output)
@@ -1010,6 +1015,7 @@ private fun collapseTextSelection(tv: TextView) {
 private fun LinModulesTab(
     modules: List<LinModuleItem>,
     loading: Boolean,
+    serviceReady: Boolean,
     onToggle: (LinModuleItem, Boolean) -> Unit,
     onAction: (LinModuleItem) -> Unit,
     onWebUI: (LinModuleItem) -> Unit,
@@ -1017,48 +1023,129 @@ private fun LinModulesTab(
     onInstall: () -> Unit,
     onLog: (LinModuleItem) -> Unit
 ) {
+    val bottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     Box(modifier = Modifier.fillMaxSize()) {
         if (loading) {
             EmptyState(
                 title = "加载中...",
                 subtitle = "",
-                modifier = Modifier.padding(bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding())
-            )
-        } else if (modules.isEmpty()) {
-            EmptyState(
-                title = "暂无 Lin 模块",
-                subtitle = "点击右下角安装模块（.lin / .zip 包）",
-                modifier = Modifier.padding(bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding())
+                modifier = Modifier.padding(bottom = 100.dp + bottomPad)
             )
         } else {
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(horizontal = 16.dp),
-                contentPadding = PaddingValues(top = 16.dp, bottom = 100.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
+                contentPadding = PaddingValues(top = 16.dp, bottom = 100.dp + bottomPad),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(modules, key = { it.id }) { module ->
-                    LinModuleCard(
-                        module = module,
-                        onToggle = { onToggle(module, it) },
-                        onAction = { onAction(module) },
-                        onWebUI = { onWebUI(module) },
-                        onDelete = { onDelete(module) },
-                        onLog = { onLog(module) }
-                    )
+                // 顶部状态条：服务身份 + 已导入模块数，一眼看出「能不能跑」和「装了几个」
+                item {
+                    GlassCard {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (serviceReady)
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                        else
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Filled.Terminal,
+                                    null,
+                                    tint = if (serviceReady) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    if (serviceReady) "ADB 服务已就绪" else "ADB 服务未连接",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 16.sp
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    if (serviceReady) "已导入 ${modules.size} 个模块"
+                                    else "先在首页启动服务，模块才能运行",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+                if (modules.isEmpty()) {
+                    // 空态与导入入口合成一张卡：直接写清「该放什么 ZIP」，不用再去猜格式
+                    item {
+                        GlassCard {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text("尚未导入模块", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    "导入包含 module.prop 和 service.sh 或 action.sh 的 ZIP",
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    "（Magisk / ADB 插件格式，装完自动开启）",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                                )
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MaterialTheme.colorScheme.primary)
+                                        .pressClickable { onInstall() }
+                                        .padding(vertical = 13.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "导入 ZIP",
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 15.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    items(modules, key = { it.id }) { module ->
+                        LinModuleCard(
+                            module = module,
+                            onToggle = { onToggle(module, it) },
+                            onAction = { onAction(module) },
+                            onWebUI = { onWebUI(module) },
+                            onDelete = { onDelete(module) },
+                            onLog = { onLog(module) }
+                        )
+                    }
                 }
             }
         }
 
-        ExtendedFloatingActionButton(
-            onClick = onInstall,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = 100.dp),
-            icon = { Icon(Icons.Filled.Add, null) },
-            text = { Text("安装模块") }
-        )
+        // 空态里已经有「导入 ZIP」大按钮，此时不再叠一个悬浮按钮
+        if (!loading && modules.isNotEmpty()) {
+            ExtendedFloatingActionButton(
+                onClick = onInstall,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 100.dp),
+                icon = { Icon(Icons.Filled.Add, null) },
+                text = { Text("安装模块") }
+            )
+        }
     }
 }
 
@@ -1125,6 +1212,38 @@ private fun LinModuleCard(
                         .padding(horizontal = 8.dp, vertical = 3.dp)
                 ) {
                     Text(module.sizeLabel, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                // 能力标（三级）：0=只用 shell；1=部分功能要 root（脚本自己有跳过逻辑）；
+                // 2=核心动作硬依赖 root。分三级是为了别把 game_optimizer 这类
+                // 「config/appops 能跑、冻结不能用」的模块一刀切成「装了白装」。
+                Spacer(modifier = Modifier.width(6.dp))
+                val capText = when (module.rootLevel) {
+                    2 -> "需 ROOT"
+                    1 -> "部分 ROOT"
+                    else -> "SHELL"
+                }
+                val capFg = when (module.rootLevel) {
+                    2 -> Color(0xFFFF8A65)
+                    1 -> Color(0xFFFFC266)
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                val capBg = when (module.rootLevel) {
+                    2 -> Color(0x33FF8A65)
+                    1 -> Color(0x26FFC266)
+                    else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(capBg)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        capText,
+                        fontSize = 11.sp,
+                        color = capFg,
+                        fontWeight = if (module.rootLevel > 0) FontWeight.Medium else FontWeight.Normal
+                    )
                 }
                 if (module.webui.isNotEmpty()) {
                     Spacer(modifier = Modifier.width(6.dp))

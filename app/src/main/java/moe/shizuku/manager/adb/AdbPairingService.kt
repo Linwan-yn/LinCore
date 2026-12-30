@@ -43,6 +43,8 @@ class AdbPairingService : Service() {
          *  服务已启动/启动失败）复用同一条通知原地刷新，通知栏只保留这一条；
          *  结果态经 DETACH 剥离前台后保留，直到用户点「知道了」或点击进 App。 */
         private const val notificationId = 1
+        /** fix43：WORKING 阶段（已发握手）的收尾门限。 */
+        private const val WORKING_TIMEOUT_MS = 45_000L
         private const val replyRequestId = 1
         private const val stopRequestId = 2
         private const val contentRequestId = 3
@@ -66,6 +68,21 @@ class AdbPairingService : Service() {
         fun stop(context: Context) {
             runCatching {
                 context.stopService(stopIntent(context))
+            }
+        }
+
+        /**
+         * fix43：停止服务**并**撤销这条通知。
+         *
+         * 页面链路已经判定「配对完成 / 服务已就绪」时，通知服务里那条影子握手可能还挂着
+         * （对同一个配对端口再连一次必然失败或长时间阻塞），于是通知中心一直停在
+         * 「正在配对…」，而页面早就全绿。仅 stopService 不足以收掉它——服务销毁时
+         * 阶段态通知可能被留下，这里显式 cancel。
+         */
+        fun stopAndCancel(context: Context) {
+            runCatching { context.stopService(stopIntent(context)) }
+            runCatching {
+                context.getSystemService(NotificationManager::class.java).cancel(notificationId)
             }
         }
 
@@ -113,6 +130,27 @@ class AdbPairingService : Service() {
 
     /** 120s 兜底退出 Runnable 句柄：成功/自动启动收尾时定向移除，避免与收尾 stopSelf 重复执行。 */
     private var fallbackRunnable: Runnable? = null
+
+    /** fix43：WORKING（已发出握手请求）阶段的短超时句柄。 */
+    private var workingTimeoutRunnable: Runnable? = null
+
+    /**
+     * fix43：WORKING 阶段必须有出口。
+     *
+     * 旧实现里握手协程一旦卡在 `AdbPairingClient.start()` 的读上，唯一的收尾是 120 秒兜底，
+     * 而兜底只静默撤通知、不落结果态——用户看到的就是「正在配对…」挂很久，自己回页面
+     * 却发现早就配好了。这里给 WORKING 单独一个 45 秒门限，到点直接落失败结果态
+     * （TLS+SPAKE2 握手正常远小于 1 秒）。
+     */
+    private fun scheduleWorkingTimeout() {
+        workingTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            Log.w(tag, "WORKING 阶段 45s 无结果，判配对超时")
+            handleResult(false, RuntimeException("配对请求超时（45 秒未收到配对服务响应）"))
+        }
+        workingTimeoutRunnable = r
+        handler.postDelayed(r, WORKING_TIMEOUT_MS)
+    }
 
     /** mDNS 监听解绑句柄。 */
     private var pairListenerHandle: (() -> Unit)? = null
@@ -237,6 +275,8 @@ class AdbPairingService : Service() {
     override fun onDestroy() {
         releaseMdnsDiscovery()
         handler.removeCallbacks(pairRebuildRunnable)
+        workingTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        workingTimeoutRunnable = null
         statusBusHandle?.invoke(); statusBusHandle = null
         serviceScope.cancel()
         // 三-1：autoStartScope 不在此 cancel——正在跑的自动启动链路不能被服务销毁掐断；
@@ -416,6 +456,7 @@ class AdbPairingService : Service() {
                         pairPort = actualPort
                     )
                 )
+                handler.post { scheduleWorkingTimeout() }
                 val key = try {
                     AdbKey(PreferenceAdbKeyStore(getSharedPreferences("adb_key", MODE_PRIVATE)), "LinCore")
                 } catch (e: Throwable) {
@@ -448,6 +489,8 @@ class AdbPairingService : Service() {
         // 收尾前先撤掉 120s 配对兜底定时器，避免半死状态下定时器游荡重复 stopSelf。
         fallbackRunnable?.let { handler.removeCallbacks(it) }
         fallbackRunnable = null
+        workingTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        workingTimeoutRunnable = null
         // 同步结果阶段到总线：页内链路据此与通知保持一致；结果通知仍由本方法专属渲染。
         PairingStatusBus.update(
             PairingStatus(

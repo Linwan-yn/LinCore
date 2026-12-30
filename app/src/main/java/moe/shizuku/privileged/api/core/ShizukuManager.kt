@@ -70,6 +70,24 @@ object ShizukuManager {
         runCatching { userStopFlag(ctx).exists() }.getOrDefault(false)
 
     /**
+     * 「这台设备上成功启动过服务端」的落盘标记。
+     *
+     * 用来挡住一类假失败通知：刚装完 App、还没配对也没点过启动，守护服务就已经在跑，
+     * 它发现「服务端未运行」→ 尝试恢复 → 必然失败 → 推「服务端恢复失败（连续 N 次）」。
+     * 用户视角是「我什么都没做，它就在报错」。
+     *
+     * 判据必须落盘：进程重启、开机自启之后仍要知道「以前成功过」。
+     */
+    private fun everStartedFlag(ctx: Context) = File(ctx.filesDir, "service_ever_started.flag")
+
+    fun markServiceEverStarted(ctx: Context) {
+        runCatching { if (!everStartedFlag(ctx).exists()) everStartedFlag(ctx).writeText("1") }
+    }
+
+    fun hasServiceEverStarted(ctx: Context): Boolean =
+        runCatching { everStartedFlag(ctx).exists() }.getOrDefault(false)
+
+    /**
      * 启动后的「尘埃落定」窗口。
      *
      * 单飞标志只在 exec 那 100~300ms 内为 true，挡不住间隔 300ms~1s 的串行连发。
@@ -1049,6 +1067,59 @@ object ShizukuManager {
         if (final == null) return@withContext identityError(identity)
         runCommandInternal(final)
     }
+
+    /**
+     * 带 stdin 的执行通道：把 [data] 写进远端进程的 stdin，返回 stdout+stderr。
+     *
+     * 存在的唯一原因：App 与 shell 两个 UID 互相看不到对方目录。
+     * `/data/user/0/<pkg>/` 是 app_data_file，shell 域既穿不过目录也没有读权限
+     * （cd 进去直接 Permission denied）；`/data/local/tmp` 属 shell，App 连 stat 都拿不到，
+     * 所以 `File("/data/local/tmp/xxx").isFile` 这类判断在 App 侧恒为 false。
+     * 把整棵模块目录在 App 侧打成 tar、走服务端进程 stdin 送过去，是不用 root 的唯一搬运通道。
+     */
+    suspend fun runCommandWithStdin(cmd: String, data: ByteArray, timeoutMs: Long = 180_000L): String =
+        withContext(Dispatchers.IO) {
+            val proc: Process? = try {
+                if (!isServerStartCommand(cmd) && isLinServerRunning())
+                    lin.Lin.newProcess(arrayOf("sh", "-c", cmd), null, null)
+                else null
+            } catch (_: Throwable) {
+                null
+            }
+            if (proc == null) return@withContext "STDIN_NO_SERVER"
+            val stdout = StringBuilder()
+            val stderr = StringBuilder()
+            // 写 stdin 必须和读 stdout 并发：管道缓冲区只有 64KB，几 MB 的 tar 先写满
+            // 就会「进程等我们读完、我们等进程腾出空间」双向卡死。
+            val writer = Thread(Runnable {
+                try {
+                    proc.getOutputStream().use { os ->
+                        os.write(data)
+                        os.flush()
+                    }
+                } catch (t: Throwable) {
+                    stderr.append("stdin:${t.message};")
+                }
+            })
+            writer.isDaemon = true
+            writer.start()
+            val errReader = Thread(Runnable {
+                try {
+                    stderr.append(proc.errorStream.bufferedReader().readText())
+                } catch (_: Throwable) {
+                }
+            })
+            errReader.isDaemon = true
+            errReader.start()
+            try {
+                stdout.append(proc.inputStream.bufferedReader().readText())
+            } catch (_: Throwable) {
+            }
+            runCatching { writer.join(minOf(timeoutMs, 120_000L)) }
+            runCatching { errReader.join(5_000L) }
+            runCatching { proc.waitFor() }
+            stdout.toString() + stderr.toString()
+        }
 
     /** 权限拒绝特征：用于判定首试身份是否被拒，决定是否升级通道。 */
     private val deniedRegex = Regex(

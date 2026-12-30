@@ -95,6 +95,27 @@ object Prefs {
         get() = sp.getBoolean("access_boot", true)
         set(v) = sp.edit().putBoolean("access_boot", v).apply()
 
+    /** 无障碍保护器：系统强杀 / 省电回收 / 厂商清理后，自动把本服务补回系统启用列表。
+     *  默认开启；与保活模式解耦——关掉强力保活也照样保护（由进程守护与进 App 巡检兜底）。 */
+    var accessibilityGuard: Boolean
+        get() = sp.getBoolean("a11y_guard", true)
+        set(v) = sp.edit().putBoolean("a11y_guard", v).apply()
+
+    /** 无障碍保护器累计自动恢复次数（系统关掉一次 +1）。 */
+    var a11yRestoreCount: Int
+        get() = sp.getInt("a11y_restore_count", 0)
+        set(v) = sp.edit().putInt("a11y_restore_count", v).apply()
+
+    /** 无障碍保护器最近一次自动恢复时间（epoch millis，0 表示从未发生）。 */
+    var a11yLastRestoreAt: Long
+        get() = sp.getLong("a11y_last_restore_at", 0L)
+        set(v) = sp.edit().putLong("a11y_last_restore_at", v).apply()
+
+    /** 无障碍回写是否因缺少 WRITE_SECURE_SETTINGS 失败——用于设置页如实提示，而不是假装已保护。 */
+    var a11yNoPermission: Boolean
+        get() = sp.getBoolean("a11y_no_permission", false)
+        set(v) = sp.edit().putBoolean("a11y_no_permission", v).apply()
+
     /** 最近一次开机自动启动结果（90l 轮新增）：时间 + 结果摘要，设置页展示，避免"静默空壳"。 */
     var lastBootResult: String
         get() = sp.getString("last_boot_result", "") ?: ""

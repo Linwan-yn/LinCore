@@ -43,6 +43,9 @@ class GuardService : Service() {
     @Volatile private var lastSuccessLogAt = 0L
     @Volatile private var lastGuideAt = 0L
 
+    /** 无障碍巡检节流计数：每 4 轮 tick（健康态约 2 分钟）检查一次。 */
+    private var a11yTickCount = 0
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -106,6 +109,15 @@ class GuardService : Service() {
     }
 
     private suspend fun tick(failStreak: Int) {
+        // 无障碍保护：与保活模式解耦，standard 模式（只有进程守护）也照样守护。
+        // 每 4 轮巡检一次，单次只是 Settings 读写，成本极低。
+        if (Prefs.accessibilityGuard && (a11yTickCount++ % 4) == 0) {
+            runCatching { AccessibilityGuard.ensure(this) }.onSuccess {
+                if (it == AccessibilityGuard.Result.RESTORED) {
+                    Log.i(TAG, "无障碍保护：检测到被系统关闭，已补回启用列表")
+                }
+            }
+        }
         // 1. 服务端未运行 → 重启（带冷却）
         val running = ShizukuManager.isRunningCompat()
         // 用户主动点过「停止」：守护不再自动拉起。否则 30 秒冷却一过 here 会用 root 通道
@@ -113,6 +125,11 @@ class GuardService : Service() {
         // 按跳过逻辑不换身份，界面上就一直是「运行身份 root」。
         // 标记由任何一次 startService 清除，所以用户点启动/配对后守护立即恢复。
         val userStopped = ShizukuManager.isUserStopped(this)
+        if (running) ShizukuManager.markServiceEverStarted(this)
+        // 从未成功启动过（刚装完、还没配对、也没点过启动）：这里的「未运行」不是故障，
+        // 别去尝试恢复、更别推「服务端恢复失败」——没 ADB、没配对，恢复必然失败，
+        // 用户看到的就是「我什么都没做它就在报错」。
+        val everStarted = ShizukuManager.hasServiceEverStarted(this)
         if (!running) {
             // 启动宽限：刚有人（主进程点启动 / 本服务自己上一轮）发起过启动，
             // binder 可能还没 ready。此时判失败会推「服务端还在启动」的假失败通知。
@@ -121,7 +138,10 @@ class GuardService : Service() {
             val inGrace = ShizukuManager.msSinceStartRequest(this) < START_GRACE_MS
             if (inGrace) Log.d(TAG, "服务端未运行，但处于启动宽限期，跳过恢复判定")
             val now = System.currentTimeMillis()
-            if (!inGrace && !userStopped && now - lastRestartAt >= RESTART_COOLDOWN_MS) {
+            if (!everStarted) {
+                // 从未成功启动过：静默等待用户自己去配对/启动，不发任何失败通知
+                Log.d(TAG, "服务端从未成功启动过，守护不介入（等用户配对或启动）")
+            } else if (!inGrace && !userStopped && now - lastRestartAt >= RESTART_COOLDOWN_MS) {
                 lastRestartAt = now
                 DiagnosticLog.append("[进程守护] 检测到服务端未运行，尝试恢复（连续失败 ${failStreak + 1} 次）")
                 // 2026-12-20 真机：服务端在 10:39→10:59 之间静默消失（10652），launch.log

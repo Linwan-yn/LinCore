@@ -39,7 +39,13 @@ data class LinModuleItem(
     val lastResult: String = "",
     val sizeLabel: String = "—",
     /** module.prop / module.json 的 banner= 字段（模块横幅图，相对模块根目录）。 */
-    val banner: String = ""
+    val banner: String = "",
+    /**
+     * 静态扫描结论（能力分级，不是权限闸门）：
+     * 0 = 只用 shell 就能跑；1 = 部分功能要 root（脚本自己有 HAS_ROOT 之类的跳过逻辑）；
+     * 2 = 核心动作硬依赖 root（/dev/freezer、写 /sys、mount remount、insmod、zygisk…）。
+     */
+    val rootLevel: Int = 0
 )
 
 /** 安装结果（66 轮）：success=是否成功；log=完整逐步日志（含时间戳）；errorCode=错误码；errorText=错误摘要。 */
@@ -137,14 +143,189 @@ object ModuleStore {
             .trim('_', ' ', '.')
             .ifBlank { "script" }
 
-    /** 90af：模块目录 sh 路径——内部自有路径存在则用内部，否则回退老路径（历史模块兼容）。 */
-    fun moduleShPath(id: String): String =
-        if (File(MODULE_HOME, id).exists()) "$MODULE_HOME/$id" else "$MODULE_ROOT/$id"
+    /**
+     * 模块在 shell 侧的可执行路径。
+     *
+     * 一律返回运行时副本目录（/data/local/tmp/LinCore/module/<id>）。App 私有目录
+     * （/data/user/0/<pkg>/files/lin-modules/<id>）是 app_data_file、父目录 700，
+     * shell 身份既穿不过目录也没有该 SELinux 类型的读权限 —— 把内部路径交给 shell 执行，
+     * 得到的就是 `sh: cd: ...: Permission denied`（模块装得上、一点就废）。
+     * 副本由 [syncModuleToRuntime] 在每次执行前镜像好；历史上就落在同一路径的模块天然兼容。
+     */
+    fun moduleShPath(id: String): String = "$MODULE_ROOT/$id"
 
-    /** 90af：模块目录 File（app 视角）——内部自有路径优先，老路径兼容。 */
-    fun moduleFileDir(ctx: Context, id: String): File =
-        if (File(ctx.filesDir, "lin-modules/$id").isDirectory) File(ctx.filesDir, "lin-modules/$id")
-        else File(MODULE_ROOT, id)
+    /** 模块运行时副本目录（shell 可见、可执行）；App 的私有目录只作为真相源。 */
+    private fun moduleRunPath(id: String): String = "$MODULE_ROOT/$id"
+
+    /**
+     * 把 App 私有模块目录镜像到 shell 可访问的运行时目录。
+     *
+     * 为什么非搬不可：`/data/user/0/<pkg>/` 属 App（app_data_file / 700），shell 进不去；
+     * `/data/local/tmp` 属 shell，App 也进不去（`File(...).isFile` 恒为 false）。
+     * 两个 UID 互相看不见对方目录，唯一通道是服务端进程的 stdin —— 所以这里在 App 侧把目录
+     * 打成 tar，走 stdin 交给 shell 侧 `tar -x` 解包。
+     *
+     * 用内容指纹短路：模块内容没变（stamp 一致）且副本里记着同一个指纹就直接跳过，
+     * 避免每次开模块都搬几 MB。
+     */
+    private fun syncModuleToRuntime(ctx: Context, id: String): Boolean {
+        val src = File(MODULE_HOME, id)
+        if (!src.isDirectory) return false
+        val dst = moduleRunPath(id)
+        val stamp = runCatching { moduleDirStamp(ctx, id) }.getOrDefault("")
+        if (stamp.isNotEmpty()) {
+            val skip = sh("[ \"\$(cat '$dst/.lin_sync_stamp' 2>/dev/null)\" = '$stamp' ] && echo SYNC_SKIP")
+            if (skip.contains("SYNC_SKIP")) return true
+        }
+        val tar = try {
+            buildTar(src)
+        } catch (e: Throwable) {
+            DiagnosticLog.append("[模块同步] $id 打包失败: ${e.message}")
+            return false
+        }
+        if (tar.isEmpty()) return false
+        val out = runBlocking {
+            ShizukuManager.runCommandWithStdin(
+                "rm -rf '$dst' 2>/dev/null; mkdir -p '$dst' 2>/dev/null; " +
+                    "tar -xf - -C '$dst' 2>/dev/null; echo TAR_EXIT=\$?; " +
+                    "chmod -R 755 '$dst' 2>/dev/null; " +
+                    "find '$dst' -type f -perm -u+x " +
+                    "-exec chcon u:object_r:shell_exec:s0 {} \\; 2>/dev/null; " +
+                    (if (stamp.isNotEmpty()) "printf '%s' '$stamp' > '$dst/.lin_sync_stamp' 2>/dev/null; " else "") +
+                    "echo SYNC_DONE",
+                tar
+            )
+        }
+        val ok = out.contains("TAR_EXIT=0") && out.contains("SYNC_DONE")
+        DiagnosticLog.append("[模块同步] $id -> $dst: " + (if (ok) "ok ${tar.size}B" else "失败 " + out.takeLast(160)))
+        return ok
+    }
+
+    /**
+     * 极简 ustar 打包：只处理普通文件与目录，够把模块目录搬过去即可。
+     *
+     * 路径按 UTF-8 字节算长度；超过 100 字节用 ustar 的 prefix 字段拆开（前缀 ≤155、
+     * 文件名 ≤100），仍放不下的跳过 —— 真出现就当该文件不参与运行时。
+     */
+    private fun buildTar(root: File): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        fun padTo512(size: Long) {
+            val rem = (size % 512L).toInt()
+            if (rem != 0) out.write(ByteArray(512 - rem))
+        }
+        fun octalField(value: Long, width: Int): ByteArray {
+            val digits = java.lang.Long.toOctalString(value)
+            val field = CharArray(width - 1) { '0' }
+            val start = maxOf(0, (width - 1) - digits.length)
+            digits.toCharArray().copyInto(field, start, 0, minOf(digits.length, width - 1))
+            val arr = ByteArray(width)
+            val bytes = String(field).toByteArray()
+            bytes.copyInto(arr, 0, 0, minOf(bytes.size, width - 1))
+            arr[width - 1] = 0
+            return arr
+        }
+        fun putHeader(name: String, size: Long, mode: Int, isDir: Boolean, mtime: Long): Boolean {
+            val full = name.toByteArray()
+            var fileName = full
+            var prefix = ByteArray(0)
+            if (full.size > 100) {
+                val cut = name.lastIndexOf('/')
+                if (cut <= 0) return false
+                prefix = name.substring(0, cut).toByteArray()
+                fileName = name.substring(cut + 1).toByteArray()
+                if (prefix.size > 155 || fileName.size > 100) return false
+            }
+            val h = ByteArray(512)
+            fileName.copyInto(h, 0, 0, minOf(fileName.size, 100))
+            octalField(mode.toLong(), 8).copyInto(h, 100)
+            octalField(0, 8).copyInto(h, 108)
+            octalField(0, 8).copyInto(h, 116)
+            octalField(size, 12).copyInto(h, 124)
+            octalField(mtime, 12).copyInto(h, 136)
+            for (i in 148 until 156) h[i] = 0x20
+            h[156] = if (isDir) '5'.code.toByte() else '0'.code.toByte()
+            "ustar".toByteArray().copyInto(h, 257)
+            h[262] = 0
+            "00".toByteArray().copyInto(h, 263)
+            "shell".toByteArray().copyInto(h, 265)
+            "shell".toByteArray().copyInto(h, 297)
+            prefix.copyInto(h, 345, 0, minOf(prefix.size, 155))
+            var sum = 0
+            for (b in h) sum += (b.toInt() and 0xFF)
+            val chkBytes = (java.lang.String.format("%06o", sum) + "\u0000 ").toByteArray()
+            chkBytes.copyInto(h, 148, 0, minOf(8, chkBytes.size))
+            out.write(h)
+            return true
+        }
+        fun walk(dir: File, rel: String) {
+            val children = dir.listFiles() ?: return
+            for (f in children.sortedBy { it.name }) {
+                // 运行时标记与看门狗 pid 不进副本：它们属于目标侧，搬过去会污染下一次指纹判断
+                if (f.name == ".lin_sync_stamp" || f.name == ".wd.pid") continue
+                val r = if (rel.isEmpty()) f.name else "$rel/${f.name}"
+                if (f.isDirectory) {
+                    if (!putHeader("$r/", 0, 493, true, f.lastModified() / 1000)) continue
+                    walk(f, r)
+                } else if (f.isFile) {
+                    val body = runCatching { f.readBytes() }.getOrNull() ?: continue
+                    val mode = if (f.canExecute()) 493 else 420
+                    if (!putHeader(r, body.size.toLong(), mode, false, f.lastModified() / 1000)) continue
+                    out.write(body)
+                    padTo512(body.size.toLong())
+                }
+            }
+        }
+        walk(root, "")
+        out.write(ByteArray(1024))
+        return out.toByteArray()
+    }
+
+    /**
+     * 按 Magisk 规范后台拉起模块服务的命令文本（交给终端任务面板，或直接 sh 执行）。
+     *
+     * 入口查找顺序：运行时副本根的 service.sh / run.sh，再 `/data/local/tmp/<id>/` 下同名脚本
+     * —— 后者是 Magisk 型模块的 customize.sh 自己部署的位置。**不能**在 App 侧用
+     * `File(...).isFile` 判断：`/data/local/tmp` 属 shell，App 连 stat 都拿不到，判断恒为 false。
+     */
+    /**
+     * 模块脚本的执行目录前缀（fix37）。
+     *
+     * 真·Magisk 模块的 customize.sh 会把运行期要用的东西铺进自己的 BASE
+     * （`/data/local/tmp/<id>`：config / snapshot / scripts，以及它复制过去的 module.prop），
+     * 并且以「BASE 里有没有 module.prop」作为解析 MODDIR 的依据
+     * （见 game_optimizer customize.sh 的 v6.2.9 注释）。所以脚本必须**优先在 BASE 里跑**，
+     * 只有 BASE 不存在时才回退运行时副本。否则模块会按「副本」自判成未部署：
+     *   - 首页报「主服务未运行」（作者 6.7.60/61 明说过不要再从副本跑）；
+     *   - 卸载时 uninstall.sh 在副本目录里找不到自己的配置快照，系统改动恢复不了。
+     *
+     * `/data/local/tmp` 属 shell、App 侧 stat 不到，只能在 shell 里判断。
+     */
+    private fun execDirExpr(id: String, varName: String = "D"): String =
+        "$varName='$MODULE_ROOT/$id'; [ -d '/data/local/tmp/$id' ] && $varName='/data/local/tmp/$id'; "
+
+    private fun startServiceCmd(id: String): String {
+        val rt = moduleRunPath(id)
+        return "export PATH=\"\$PATH:/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin\"; " +
+            "chmod -R 755 '$rt' 2>/dev/null; " +
+            "find '$rt' -type f -perm -u+x -exec chcon u:object_r:shell_exec:s0 {} \\; 2>/dev/null; " +
+            execDirExpr(id) +
+            "SVC=''; for p in \"\$D/service.sh\" \"\$D/run.sh\" '$rt/service.sh' '$rt/run.sh'; do " +
+            "[ -f \"\$p\" ] && SVC=\"\$p\" && break; done; " +
+            "if [ -z \"\$SVC\" ]; then echo 模块缺少可执行入口（没有 run.sh / service.sh / action.sh）; else " +
+            "MD=\"\$(dirname \"\$SVC\")\"; cd \"\$MD\" 2>/dev/null; " +
+            "(MODDIR=\"\$MD\" setsid sh \"\$SVC\" </dev/null >/dev/null 2>&1 &); " +
+            "sleep 1; pgrep -f \"\$SVC\" >/dev/null 2>&1 && echo MODULE_STARTED || echo MODULE_NO_PROC; fi"
+    }
+
+    /**
+     * 模块 WebUI 的执行上下文目录（给 ksu 桥的 `cd` 与脚本路径用）。
+     *
+     * 必须给运行时副本，不能给 App 私有目录：桥的每条命令都在服务端 shell 里跑
+     * `cd '<dir>' && { ... }`，而 `/data/user/0/<pkg>/` 属 App、shell 进不去 ——
+     * cd 直接 Permission denied，模块页面所有 exec / 自检 / 状态轮询全是「无输出」，
+     * 首页就停在「未运行」。
+     */
+    fun moduleFileDir(ctx: Context, id: String): File = File(MODULE_ROOT, id)
 
     private fun sh(cmd: String): String = runBlocking { ShizukuManager.runCommand(cmd) }
 
@@ -166,7 +347,20 @@ object ModuleStore {
         val stub = "/data/local/tmp/LinCore/.inst_stub"
         val cmd = buildString {
             append("STUB='$stub'; MODPATH='${dir.absolutePath}'; MODID='$id'; ")
-            append("rm -rf \"\$STUB\"; mkdir -p \"\$STUB\" '/data/local/tmp/$id'; ")
+            append("rm -rf \"\$STUB\"; mkdir -p \"\$STUB\"; ")
+            // fix36：模块自己写死的部署根 /data/local/tmp/<id> 可能是历史遗留、属主不是 shell
+            // （以前用 root 装过、或别的管理器装过），这时 customize.sh 的 mkdir/cp 全部
+            // Permission denied，铺出来的只有空壳，WebUI 就报「脚本没有输出」「找不到
+            // freezer_report.sh」，config 目录也写不进去（自检「配置可写」红）。
+            // /data/local/tmp 属 shell 且无 sticky，所以 shell 能删掉别人留下的条目；
+            // 先试 chmod（万一属主是自己），不行再整体重建，最后再 mkdir。
+            append("DEP='/data/local/tmp/$id'; ")
+            append("if [ -e \"\$DEP\" ] && [ ! -w \"\$DEP\" ]; then " +
+                "chmod -R u+rwX \"\$DEP\" 2>/dev/null; fi; ")
+            append("if [ -e \"\$DEP\" ] && [ ! -w \"\$DEP\" ]; then " +
+                "echo \"DEP_NOT_WRITABLE, recreating\"; rm -rf \"\$DEP\" 2>/dev/null; fi; ")
+            append("mkdir -p \"\$DEP\" 2>/dev/null; chmod 755 \"\$DEP\" 2>/dev/null; ")
+            append("[ -w \"\$DEP\" ] && echo \"DEP_READY=1\" || echo \"DEP_READY=0\"; ")
             append("BB=''; ")
             append("for p in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox " +
                 "/system/xbin/busybox /system/bin/busybox; do [ -x \"\$p\" ] && BB=\"\$p\" && break; done; ")
@@ -320,7 +514,11 @@ object ModuleStore {
                 // SELinux enforcing 下禁止 shell 域 exec 原生 ELF（chmod 修不了），
                 // 标为 shell_exec 后 shell 域可执行。失败静默（无权限时至少 chmod 生效）
                 "chmod -R 755 \"\$d\" 2>/dev/null; " +
-                "chcon -R u:object_r:shell_exec:s0 \"\$d\" 2>/dev/null; " +
+                // 只给可执行文件打 shell_exec：整棵 chcon -R 会把目录与 module.prop /
+                // module.json 一起改成 shell_exec，App（untrusted_app）随后读不到元数据，
+                // 模块明明在盘上却从列表消失，且删不掉、装不回去。
+                "find \"\$d\" -type f -perm -u+x " +
+                "-exec chcon u:object_r:shell_exec:s0 {} \\; 2>/dev/null; " +
                 "st=\$(find \"\$d\" -maxdepth 1 -type f " +
                 "\\( -name 'module.json' -o -name 'module.prop' -o -name 'run.sh' " +
                 "-o -name 'service.sh' -o -name 'stop.sh' -o -name 'uninstall.sh' \\) " +
@@ -328,10 +526,18 @@ object ModuleStore {
                 "printf '@@S:%s=%s\\n' \"\$id\" \"\$st\"; done"
         )
         val reset = StringBuilder()
+        // 新装模块在 /data/local/tmp/LinCore/module/<id> 有一份「运行时副本」，批量命令会把它
+        // 也扫成一条 stamp；而内部目录那一份的 mtime 与副本不同。同一个 id 被两套路径各算一次
+        // stamp，checkModuleUpdatedStamp 就会判成「内容变了」→ stopModule + 关开关：
+        // 表现为「装完是关的」「打开开关一会儿自己又关回去」「进 WEBUI 显示未运行」。
+        // 所以这里先拿到内部目录的 id 集合，批量结果里命中就跳过，统一交给下面的内部目录循环判定。
+        val internalIds = File(ctx.filesDir, "lin-modules")
+            .listFiles()?.filter { it.isDirectory }?.map { it.name }?.toHashSet() ?: HashSet()
         for (part in raw.split("@@S:").drop(1)) {
             val id = part.substringBefore('=').trim()
             val stamp = part.substringAfter('=').trim()
             if (id.isBlank()) continue
+            if (id in internalIds) continue
             if (checkModuleUpdatedStamp(ctx, id, stamp)) {
                 if (reset.isNotEmpty()) reset.append("；")
                 reset.append(id)
@@ -340,9 +546,10 @@ object ModuleStore {
         // 90af：内部自有路径模块（sh 批量命令扫不到）逐模块 File stamp 检测
         val home = File(ctx.filesDir, "lin-modules")
         if (home.isDirectory) {
+            val done = reset.split("；").filter { it.isNotBlank() }.toHashSet()
             home.listFiles()?.filter { it.isDirectory }?.forEach { d ->
                 val id = d.name
-                if (reset.contains(id)) return@forEach
+                if (id in done) return@forEach
                 val stamp = moduleDirStamp(ctx, id)
                 if (stamp.isNotBlank() && checkModuleUpdatedStamp(ctx, id, stamp)) {
                     if (reset.isNotEmpty()) reset.append("；")
@@ -837,7 +1044,9 @@ object ModuleStore {
             // 1) 模块自带 stop.sh（第一手段，精确停调度器/清理 pid/标志文件）；
             //    90f 轮：timeout 5 包裹，stop.sh 挂起（while 循环/等进程）自动跳过，不阻塞后续兜底
             //    90s 轮：subshell cd 到模块目录再执行——stop.sh 内相对路径依赖 CWD 为模块根目录
-            append("test -f '$dir/stop.sh' && (cd '$dir' && timeout 5 sh stop.sh 2>&1) || true; ")
+            append(execDirExpr(id))
+            append("s=\"\$D/stop.sh\"; [ -f \"\$s\" ] || s='$dir/stop.sh'; " +
+                "[ -f \"\$s\" ] && ( cd \"\$(dirname \"\$s\")\" && timeout 5 sh \"\$s\" 2>&1 ) || true; ")
             // 2) 看门狗：.wd.pid 精确杀（旧/新 monitor 均可靠）→ 3) tag 字符类 pkill 兜底（新 monitor）
             append("wd=\$(cat '$dir/.wd.pid' 2>/dev/null); ")
             append("case \"\$wd\" in ''|*[!0-9]*) : ;; *) kill \"\$wd\" 2>/dev/null;; esac; ")
@@ -857,6 +1066,97 @@ object ModuleStore {
     }
 
     // ---------- Lin 模块 ----------
+
+    /**
+     * 硬 root 依赖 —— 没有 uid 0 就**做不到**（不是探测、不是读，而是执行/写入）。
+     *
+     * 只收真正会失败的动作，避免把「读 /sys 看看」「mount | grep 判断」算进来：
+     * 那些在 shell 下能跑，把它们算成 root 需求会让大部分模块都被误标。
+     */
+    private val ROOT_HARD_PATTERNS: List<Regex> = listOf(
+        Regex("/dev/freezer"),
+        Regex("cgroup\\.freeze"),
+        Regex("sys/fs/cgroup/[^\\s\"']*\\s*>"),
+        Regex(">\\s*\"?/sys/"),
+        Regex(">\\s*\"?/dev/block"),
+        Regex("mount\\s+(-o\\s*remount|--bind|-t\\s)"),
+        Regex("\\b(insmod|rmmod|modprobe)\\b"),
+        Regex("zygisk", RegexOption.IGNORE_CASE),
+        Regex("magiskpolicy"),
+        Regex("setenforce"),
+        Regex("[|;&]\\s*su\\s")
+    )
+
+    /**
+     * root 守卫：脚本自己判断了「没 root 就跳过」。
+     *
+     * 命中守卫的模块不是「装了白装」，而是**降级可用** —— game_optimizer 就是典型：
+     * 全篇 HAS_ROOT 分支，config / appops / 触控能跑，只有冻结那块跳过。
+     * 所以它必须和「纯 root 模块」分开显示，否则用户会误以为整个模块都用不了。
+     */
+    private val ROOT_GUARD_PATTERNS: List<Regex> = listOf(
+        Regex("HAS_ROOT"),
+        Regex("id\\s+-u"),
+        Regex("\\bis_root\\b|\\bIS_ROOT\\b"),
+        Regex("\\[\\[?\\s*\\$?\\(?id -u\\)?\\s*(==|=|-eq)\\s*0")
+    )
+
+    // 模块目录 mtime 变了才重算，避免每次列表刷新都重扫几十 KB 脚本
+    private val needRootCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Int>>()
+
+    /** 模块里参与判定的文本：入口脚本 + customize + scripts/ 下前 12 个。每个最多读 96KB。 */
+    private fun collectScriptTexts(dir: File): List<String> {
+        val files = ArrayList<File>()
+        listOf(
+            "module.prop", "service.sh", "run.sh", "action.sh",
+            "customize.sh", "post-fs-data.sh", "uninstall.sh"
+        ).forEach { n -> File(dir, n).takeIf { it.isFile }?.let { files.add(it) } }
+        File(dir, "scripts").takeIf { it.isDirectory }?.listFiles()
+            ?.filter { it.isFile && (it.name.endsWith(".sh") || it.name.endsWith(".prop")) }
+            ?.take(12)?.forEach { files.add(it) }
+        return files.mapNotNull { f ->
+            runCatching {
+                f.bufferedReader().use { br ->
+                    val buf = CharArray(96 * 1024)
+                    val n = br.read(buf)
+                    if (n <= 0) null else String(buf, 0, n)
+                }
+            }.getOrNull()
+        }
+    }
+
+    private fun detectRootLevel(id: String, dir: File): Int = runCatching {
+        val stamp = dir.lastModified()
+        needRootCache[id]?.let { if (it.first == stamp) return it.second }
+        val texts = collectScriptTexts(dir)
+        val hard = texts.any { t -> ROOT_HARD_PATTERNS.any { it.containsMatchIn(t) } }
+        val level = when {
+            !hard -> 0
+            texts.any { t -> ROOT_GUARD_PATTERNS.any { it.containsMatchIn(t) } } -> 1
+            else -> 2
+        }
+        needRootCache[id] = stamp to level
+        level
+    }.getOrDefault(0)
+
+    /**
+     * 运行环境预检：模块脚本依赖、但这台设备上不存在的命令。
+     *
+     * 典型是 `#!/system/bin/busybox ash` —— 系统本身不带 busybox，很多 Magisk 模块
+     * 的入口脚本第一行就是它。安装侧已有桩兜底，但用户仍应知道「它原本要什么」。
+     */
+    fun missingCommands(): String {
+        val want = listOf("nohup", "setsid", "flock", "curl", "wget", "jq", "bc", "sqlite3", "busybox")
+        val cmd = buildString {
+            append("miss=''; for c in ").append(want.joinToString(" ")).append("; do ")
+            append("command -v \"\$c\" >/dev/null 2>&1 || miss=\"\$miss \$c\"; done; ")
+            append("echo \"MISSING_CMD=\$miss\"")
+        }
+        return runCatching {
+            val out = sh(cmd).trim()
+            out.substringAfter("MISSING_CMD=", "").trim()
+        }.getOrDefault("")
+    }
 
     /** Magisk/KernelSU module.prop 键值解析（模块元数据兼容层）。 */
     private fun parseModuleProp(content: String): Map<String, String> {
@@ -886,7 +1186,16 @@ object ModuleStore {
             "grep -qiE '^[[:space:]]*#off[[:space:]]*$' \"\$d/run.sh\" 2>/dev/null && echo 1 || echo 0; " +
             "printf 'webui='; [ -f \"\$d/webroot/index.html\" ] && echo 'webroot/index.html' || echo ''; " +
             "printf 'script='; [ -f \"\$d/run.sh\" -o -f \"\$d/service.sh\" ] && echo 1 || echo 0; " +
+            // 「运行」按钮的可用入口：run.sh / service.sh / action.sh 任一存在即可。
+            // action.sh 是 Magisk 规范里的一次性操作脚本，旧版完全没认，
+            // 只有 action.sh 的插件装进去后卡片上一个能点的按钮都没有。
+            "printf 'action='; [ -f \"\$d/run.sh\" -o -f \"\$d/service.sh\" -o -f \"\$d/action.sh\" ] && echo 1 || echo 0; " +
             "printf 'size='; du -sk \"\$d\" 2>/dev/null | cut -f1; " +
+            // 需不需要 root：老路径模块只能让 shell 自己 grep（App 进不去 /data/local/tmp）
+            // 能力分级（老路径只能让 shell 自己判）：命中硬 root 动作后，再看有没有 HAS_ROOT 守卫
+            "printf 'root='; if grep -qE '/dev/freezer|cgroup\\.freeze|>[[:space:]]*\"?/sys/|>[[:space:]]*\"?/dev/block|mount[[:space:]]+(-o[[:space:]]*remount|--bind|-t[[:space:]])|\\b(insmod|rmmod|modprobe)\\b|zygisk|magiskpolicy|setenforce' \"\$d\"/*.sh 2>/dev/null; then " +
+            "grep -qE 'HAS_ROOT|id[[:space:]]+-u|is_root|IS_ROOT' \"\$d\"/*.sh 2>/dev/null && echo 1 || echo 2; " +
+            "else echo 0; fi; " +
             "printf '@@E\\n'; done"
     }
 
@@ -908,7 +1217,9 @@ object ModuleStore {
             var toggle = false
             var webui = ""
             var hasScript = false
+            var hasActionEntry = false
             var sizeKb = 0L
+            var rootLevelFlag = 0
             for (line in lines.drop(1)) {
                 when {
                     line.startsWith("json=") -> jsonMode = line.substringAfter('=').trim() == "1"
@@ -916,7 +1227,9 @@ object ModuleStore {
                     line.startsWith("toggle=") -> toggle = line.substringAfter('=').trim() == "1"
                     line.startsWith("webui=") -> webui = line.substringAfter('=').trim()
                     line.startsWith("script=") -> hasScript = line.substringAfter('=').trim() == "1"
+                    line.startsWith("action=") -> hasActionEntry = line.substringAfter('=').trim() == "1"
                     line.startsWith("size=") -> sizeKb = line.substringAfter('=').trim().toLongOrNull() ?: 0L
+                    line.startsWith("root=") -> rootLevelFlag = line.substringAfter('=').trim().toIntOrNull() ?: 0
                 }
             }
             if (metaB64.isBlank()) continue
@@ -939,11 +1252,12 @@ object ModuleStore {
                     enabled = isEnabled(ctx, id),
                     // 与原逻辑一致：json 模块 webui 只读 module.json 的 webui 字段；prop 模块回退 webroot/index.html
                     webui = if (json != null) json.optString("webui", "") else webui,
-                    hasAction = if (json != null) json.optBoolean("action", false) else hasScript,
+                    hasAction = if (json != null) json.optBoolean("action", false) else hasActionEntry,
                     hasService = if (json != null) json.optBoolean("service", false) || toggle else hasScript,
                     lastResult = getModuleResult(ctx, id),
                     sizeLabel = formatSize(sizeKb),
-                    banner = json?.optString("banner", "")?.takeIf { it.isNotBlank() } ?: prop["banner"] ?: ""
+                    banner = json?.optString("banner", "")?.takeIf { it.isNotBlank() } ?: prop["banner"] ?: "",
+                    rootLevel = rootLevelFlag
                 )
             )
             seen.add(id)
@@ -980,7 +1294,12 @@ object ModuleStore {
                     c.contains(Regex("^[ \t]*#off[ \t]*$", RegexOption.MULTILINE))
             } catch (_: Throwable) { false }
             val webui = if (File(d, "webroot/index.html").isFile) "webroot/index.html" else ""
-            val hasScript = runFile.isFile || File(d, "service.sh").isFile
+            // .deployed_service 是安装时由 shell 探测后留下的标记：Magisk 型模块的
+            // service.sh 部署在 /data/local/tmp/<id>，App 看不到那个目录，只能靠标记认。
+            val hasScript = runFile.isFile || File(d, "service.sh").isFile ||
+                File(d, ".deployed_service").isFile
+            // 「运行」按钮额外认 action.sh（Magisk 规范的一次性操作脚本）
+            val hasActionScript = hasScript || File(d, "action.sh").isFile
             var sizeKb = 0L
             try {
                 d.walkTopDown().filter { it.isFile }.forEach { sizeKb += it.length() }
@@ -995,11 +1314,12 @@ object ModuleStore {
                     author = json?.optString("author") ?: prop["author"] ?: "",
                     enabled = isEnabled(ctx, id),
                     webui = if (json != null) json.optString("webui", "") else webui,
-                    hasAction = if (json != null) json.optBoolean("action", false) else hasScript,
+                    hasAction = if (json != null) json.optBoolean("action", false) else hasActionScript,
                     hasService = if (json != null) json.optBoolean("service", false) || toggle else hasScript,
                     lastResult = getModuleResult(ctx, id),
                     sizeLabel = formatSize(sizeKb),
-                    banner = json?.optString("banner", "")?.takeIf { it.isNotBlank() } ?: prop["banner"] ?: ""
+                    banner = json?.optString("banner", "")?.takeIf { it.isNotBlank() } ?: prop["banner"] ?: "",
+                    rootLevel = detectRootLevel(id, d)
                 )
             )
             seen.add(id)
@@ -1075,15 +1395,19 @@ object ModuleStore {
                     append("rm -f '$dir/.pid'; ")
                     append("pkill -f '$dir/[$f]$rest' 2>/dev/null; ")
                     // 模块自带清理脚本：timeout 5 包裹，挂起自动跳过（绝不阻塞后续删除）
-                    append("test -f '$dir/stop.sh' && timeout 5 sh '$dir/stop.sh' 2>&1 || true; ")
-                    append("test -f '$dir/uninstall.sh' && timeout 5 sh '$dir/uninstall.sh' 2>&1 || true; ")
+                    append(execDirExpr(id))
+                    append("s=\"\$D/stop.sh\"; [ -f \"\$s\" ] || s='$dir/stop.sh'; " +
+                        "[ -f \"\$s\" ] && ( cd \"\$(dirname \"\$s\")\" && timeout 5 sh \"\$s\" 2>&1 ) || true; ")
+                    append("u=\"\$D/uninstall.sh\"; [ -f \"\$u\" ] || u='$dir/uninstall.sh'; " +
+                        "[ -f \"\$u\" ] && ( cd \"\$(dirname \"\$u\")\" && timeout 5 sh \"\$u\" 2>&1 ) || true; ")
                     append("pkill -f '$dir/[$f]$rest' 2>/dev/null; true")
                 }
             )
         } catch (_: Throwable) {}
         // ② 目录删除独立执行，不受上面任何脚本挂起/异常影响；老路径 + 内部自有路径都清
         try {
-            sh("rm -rf '$MODULE_ROOT/$id'")
+            // 运行时副本（$MODULE_ROOT/<id>）+ customize.sh 的部署目录（/data/local/tmp/<id>）
+            sh("rm -rf '$MODULE_ROOT/$id' '/data/local/tmp/$id'")
         } catch (_: Throwable) {}
         try {
             // 旧版把模块目录 chcon 成 shell_exec，App 域删不掉（deleteRecursively 静默失败），
@@ -1094,14 +1418,50 @@ object ModuleStore {
         clearModuleResult(ctx, id)
     }
 
-    /** 模块入口脚本原文与它的绝对路径：run.sh 优先，Magisk 模块兼容 service.sh。 */
+    /**
+     * 读模块根目录下的某个入口文件。
+     *
+     * 内部自有目录（files/lin-modules/<id>）是 App 自己的私有空间，直接 File 读即可，
+     * 服务没连上也能判断「这个模块有没有入口」；老路径（/data/local/tmp/...）App 读不到，
+     * 只能交给 shell。
+     */
+    private fun readModuleFile(id: String, name: String): String {
+        // 固定读 App 私有目录（真相源）：App 直读不依赖服务端，服务没连上也能判断有没有入口。
+        // 运行时副本在 /data/local/tmp，属 shell，App 连 stat 都拿不到，不能拿来读。
+        val internal = File(MODULE_HOME, id)
+        if (internal.isDirectory) {
+            return runCatching {
+                File(internal, name).takeIf { it.isFile }?.readText() ?: ""
+            }.getOrDefault("")
+        }
+        // 老路径历史模块：目录属 shell，只能让 shell 读
+        return sh("cat '$MODULE_ROOT/$id/$name' 2>/dev/null")
+    }
+
     private fun moduleEntryText(id: String): Pair<String, String> {
         val dir = moduleShPath(id)
         val runPath = "$dir/run.sh"
-        val run = sh("cat '$runPath' 2>/dev/null")
+        val run = readModuleFile(id, "run.sh")
         if (run.isNotBlank()) return run to runPath
         val svcPath = "$dir/service.sh"
-        return sh("cat '$svcPath' 2>/dev/null") to svcPath
+        return readModuleFile(id, "service.sh") to svcPath
+    }
+
+    /**
+     * 「运行」按钮要跑的脚本入口，顺序 run.sh → action.sh → service.sh。
+     *
+     * `action.sh` 是 Magisk / KernelSU 规范里「用户手动点操作」的一次性脚本；
+     * `service.sh` 是开机常驻服务。以前这里只认 run.sh / service.sh，
+     * 于是「只有 module.prop + action.sh」的插件装进去之后，卡片上既没有开关也没有
+     * 运行按钮 —— 装得上、点什么都没反应，等于白装。
+     */
+    private fun actionEntryText(id: String): Pair<String, String> {
+        val dir = moduleShPath(id)
+        for (name in listOf("run.sh", "action.sh", "service.sh")) {
+            val body = readModuleFile(id, name)
+            if (body.isNotBlank()) return body to "$dir/$name"
+        }
+        return "" to ""
     }
 
     /**
@@ -1115,26 +1475,31 @@ object ModuleStore {
      * 所以这类脚本只能以「文件」方式调用（$0 才是真实路径），和开关那边同口径。
      */
     fun moduleActionScript(ctx: Context, id: String): String {
+        syncModuleToRuntime(ctx, id)
         val dir = moduleShPath(id)
-        val (body, entryPath) = moduleEntryText(id)
-        if (body.isBlank()) return ""
-        val prep = "chmod -R 755 '$dir' 2>/dev/null; " +
+        val (body, entryPath) = actionEntryText(id)
+        if (body.isBlank()) {
+            // 根目录没有入口脚本：Magisk 型模块由 customize.sh 把 service.sh 部署到
+            // /data/local/tmp/<id>，那里也算入口。交给 shell 现找现起，找不到会回显中文提示。
+            return startServiceCmd(id)
+        }
+        val prep = execDirExpr(id) + "chmod -R 755 '$dir' 2>/dev/null; " +
             // 只给可执行文件打 shell_exec：整棵树 -R 会把目录与元数据一起改成 shell_exec，
             // App 之后读不到 module.prop、删不掉目录 → 模块从列表消失
             "find '$dir' -type f -perm -u+x " +
             "-exec chcon u:object_r:shell_exec:s0 {} \\; 2>/dev/null; "
         if (hasOnBlock(body)) {
             val block = extractBlockText(body, true)
-            return prep + "cd '$dir' && $block"
+            return prep + "cd \"\$D\" && $block"
         }
-        // 无 #on 标记 = 开机常驻服务脚本，按文件后台拉起并回显是否活着
-        val runtimeSvc = "/data/local/tmp/$id/service.sh"
-        val svc = if (File(runtimeSvc).isFile) runtimeSvc else entryPath
-        if (!File(svc).isFile) return ""
-        return "export PATH=\"\$PATH:/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin\"; " +
-            prep +
-            "(setsid sh '$svc' </dev/null >/dev/null 2>&1 &); " +
-            "sleep 1; pgrep -f '$svc' >/dev/null 2>&1 && echo MODULE_STARTED || echo MODULE_NO_PROC"
+        // action.sh 是手动触发的一次性脚本：前台执行、把输出直接带回卡片。
+        // 不能丢后台再 pgrep —— 跑完就退出的脚本必然被判成「未启动」。
+        if (entryPath.endsWith("/action.sh")) {
+            return prep + "cd \"\$D\" && MODDIR='$dir' sh '$entryPath' 2>&1"
+        }
+        // 无 #on 标记 = 开机常驻服务脚本：交给 startServiceCmd 统一找入口并后台拉起
+        // （含 MODDIR 注入、PATH 补 Magisk/KernelSU bin、chcon、pgrep 回显）
+        return startServiceCmd(id)
     }
 
     // ---------- 模块引擎（开关 = 状态 + 引擎统一执行） ----------
@@ -1149,9 +1514,23 @@ object ModuleStore {
         val op = if (on) "开启" else "关闭"
         return try {
             val msg = if (on) {
+                // 启用前先镜像到 shell 可见目录：App 私有目录 shell 进不去，不镜像的话
+                // customize.sh / service.sh 一律 Permission denied，装了等于没装。
+                syncModuleToRuntime(ctx, id)
                 val script = moduleEntryText(id).first
                 if (script.isBlank()) {
-                    "模块缺少 run.sh / service.sh"
+                    // 根目录没有 run.sh / service.sh：可能是只有 action.sh 的插件，也可能是
+                    // customize.sh 把 service.sh 部署到 /data/local/tmp/<id> 的 Magisk 型模块。
+                    // 统一交给 shell 现找现起，别在 App 侧猜（App 看不到 /data/local/tmp）。
+                    val r = sh(startServiceCmd(id))
+                    when {
+                        r.contains("MODULE_STARTED") -> {
+                            spawnModuleWatchdog(ctx, id)
+                            "MODULE_STARTED"
+                        }
+                        actionEntryText(id).first.isNotBlank() -> "该模块只有 action.sh，请点「运行」执行"
+                        else -> r.trim().ifBlank { "模块缺少可执行入口（没有 run.sh / service.sh / action.sh）" }
+                    }
                 } else {
                     if (!hasOnBlock(script)) {
                         // Magisk / KernelSU 兼容回退：这类模块的 service.sh 本身就是开机服务脚本，
@@ -1290,24 +1669,14 @@ object ModuleStore {
      * @return 是否检测到进程已起
      */
     private fun startMagiskStyleService(ctx: Context, id: String): Boolean {
-        val dir = moduleShPath(id)
-        // 优先用运行时目录里的 service.sh：customize.sh 已把 service.sh + lib + modules 铺到
-        // /data/local/tmp/<id>，模块自己的守护/单实例锁（lib/daemon_guard.sh）也按这个路径认亲。
-        // 如果这里起模块目录里的那一份，会和安装阶段起的实例成为两个不同 cmdline 的进程，
-        // daemon_guard 抢锁直接退出 → pgrep 找不到 → 卡片误报「未启动」。
-        val runtimeSvc = "/data/local/tmp/$id/service.sh"
-        val svc = if (File(runtimeSvc).isFile) runtimeSvc else "$dir/service.sh"
-        if (!File(svc).isFile) return false
-        val r = sh(
-            "export PATH=\"\$PATH:/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/modules/busybox-ndk/system/bin\"; " +
-                "chmod -R 755 '$dir' 2>/dev/null; " +
-                "find '$dir' -type f -perm -u+x -exec chcon u:object_r:shell_exec:s0 {} \\; 2>/dev/null; " +
-                "(setsid sh '$svc' </dev/null >/dev/null 2>&1 &); " +
-                "sleep 1; pgrep -f '$svc' >/dev/null 2>&1 && echo MODULE_STARTED || echo MODULE_NO_PROC"
-        )
-        DiagnosticLog.append("[模块] $id 无 #on 块，按 Magisk 服务脚本后台拉起: ${r.takeLast(80)}")
-        spawnModuleWatchdog(ctx, id)
-        return r.contains("MODULE_STARTED")
+        // 入口交给 shell 现找（运行时副本根的 service.sh / run.sh 优先，再 /data/local/tmp/<id>）：
+        // 旧写法在 App 侧 `File("/data/local/tmp/...").isFile` 判断，那个路径属 shell、
+        // App 连 stat 都拿不到，判断恒为 false ——「运行时目录优先」这条兼容从来没生效过。
+        val r = sh(startServiceCmd(id))
+        DiagnosticLog.append("[模块] $id 无 #on 块，按 Magisk 服务脚本后台拉起: " + r.takeLast(80))
+        val ok = r.contains("MODULE_STARTED")
+        if (ok) spawnModuleWatchdog(ctx, id)
+        return ok
     }
 
     /** 模块开关 UI 要真实执行的脚本：#on 块（开）；[stopScript] 完整停止序列（关）。后台登记到终端任务面板执行。 */
@@ -1315,24 +1684,15 @@ object ModuleStore {
         return if (on) {
             // 90s：独立取原始全文提取 #on 块（moduleActionScript 已带 cd 前缀，不能直接用于块提取），
             // 并先 cd 到模块目录——脚本相对路径（如 . ./lib/core.sh）依赖 CWD 为模块根目录
+            syncModuleToRuntime(ctx, id)
             val dir = moduleShPath(id)
-            val raw = sh("cat '$dir/run.sh' 2>/dev/null")
-                .ifBlank { sh("cat '$dir/service.sh' 2>/dev/null") }
+            // 用 App 侧直读判断 #on 块：多一次 sh cat 只为了读一个自己能读的文件，服务断开还会读到空
+            val raw = readModuleFile(id, "run.sh").ifBlank { readModuleFile(id, "service.sh") }
             val block = if (hasOnBlock(raw)) extractBlockText(raw, true) else ""
             if (block.isBlank()) {
                 // Magisk/KernelSU 模块没有 #on 标记：service.sh 就是开机服务，后台拉起。
-                // 这里返回的是「交给终端任务面板执行的命令文本」，所以直接拼 setsid 命令。
-                // 与 startMagiskStyleService 同口径：运行时目录那份优先，pgrep/单实例锁才认得同一个进程。
-                val runtimeSvc = "/data/local/tmp/$id/service.sh"
-                val svc = if (File(runtimeSvc).isFile) runtimeSvc else "$dir/service.sh"
-                if (File(svc).isFile)
-                    "export PATH=\"\$PATH:/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin\"; " +
-                        "chmod -R 755 '$dir' 2>/dev/null; " +
-                        "find '$dir' -type f -perm -u+x " +
-                        "-exec chcon u:object_r:shell_exec:s0 {} \\; 2>/dev/null; " +
-                        "setsid sh '$svc' </dev/null >/dev/null 2>&1 & " +
-                        "sleep 1; pgrep -f '$svc' >/dev/null && echo MODULE_STARTED || echo MODULE_NO_PROC"
-                else "echo 脚本缺少 #on 块"
+                // 入口与鉴权统一交给 startServiceCmd（含运行时副本与 /data/local/tmp/<id> 两处查找）
+                startServiceCmd(id)
             } else
                 // 90s：先 cd 到模块目录（脚本相对路径依赖 CWD）；
                 // 90u：执行前确保可执行环境（chmod + chcon shell_exec，SELinux enforcing 下
@@ -1369,7 +1729,11 @@ object ModuleStore {
         if (raw.startsWith("https://")) return raw
         if (raw.startsWith("http://")) return ""
         val dirName = raw.substringBeforeLast('/').ifBlank { "." }
-        val dir = moduleShPath(module.id)
+        // 先同步到运行时副本再读：App 私有目录 shell 进不去，cd 失败 → out 为空 →
+        // 旧代码 `return raw` 会把相对路径当 URL 交给 WebView，拼出 http://webroot/index.html，
+        // 用户看到的就是 ERR_CLEARTEXT_NOT_PERMITTED 那个错误页。
+        syncModuleToRuntime(ctx, module.id)
+        val dir = moduleRunPath(module.id)
         val dest = File(ctx.cacheDir, "webui_${module.id}")
         val entry = File(dest, raw)
         val stampFile = File(dest, STAMP_FILE)
@@ -1390,7 +1754,8 @@ object ModuleStore {
                 "find '$dirName' -type f 2>/dev/null | while read f; do " +
                 "echo \"\$f|\$(base64 -w0 < \"\$f\" 2>/dev/null)\"; done"
         )
-        if (out.isBlank()) return raw
+        // 拷不出来就明确放弃：把相对路径当 URL 扔给 WebView 只会得到一个无法解析的主机名
+        if (out.isBlank()) return ""
         dest.deleteRecursively()
         dest.mkdirs()
         for (line in out.lines()) {
@@ -1544,15 +1909,32 @@ object ModuleStore {
             emit("-", "Installing $fileName")
             // 2) 元数据校验（module.json：Lin 原生 / module.prop：Magisk/KernelSU 兼容）
             emit("-", "Checking module metadata (module.json / module.prop)")
-            val metaFile = listOf(
-                File(tmp, "module.json"),
-                File(tmp, "module/module.json"),
-                File(tmp, "module.prop"),
-                File(tmp, "module/module.prop")
-            ).firstOrNull { it.exists() } ?: run {
-                emit("!", "Module metadata not found (need module.json or module.prop)")
-                return finishFail(OpErrorCode.METADATA, "模块包中未找到 module.json 或 module.prop")
+            val metaNames = listOf("module.json", "module/module.json", "module.prop", "module/module.prop")
+            // 用户手里的包十有八九是「选中文件夹右键压缩」，解压后多包一层（xxx/module.prop）。
+            // Magisk 官方安装器对这种结构直接报错，但在这里报错没有任何意义——包里东西
+            // 是齐的，只是根不在顶层。所以：顶层找不到元数据时下钻一层，若唯一子目录里
+            // 带着元数据，就认它为内容根。__MACOSX / .DS_Store 这类压缩副产物不算子目录。
+            val flatMeta = metaNames.map { File(tmp, it) }.firstOrNull { it.exists() }
+            val nestedRoot = if (flatMeta == null) {
+                tmp.listFiles()
+                    ?.filter { it.isDirectory && !it.name.startsWith(".") && it.name != "__MACOSX" }
+                    ?.singleOrNull()
+                    ?.takeIf { root -> metaNames.any { File(root, it).exists() } }
+            } else null
+            if (nestedRoot != null) {
+                emit("-", "Module metadata found in sub folder: ${nestedRoot.name}/")
             }
+            val metaFile = flatMeta
+                ?: nestedRoot?.let { root -> metaNames.map { File(root, it) }.firstOrNull { it.exists() } }
+                ?: run {
+                    emit("!", "Module metadata not found (need module.json or module.prop)")
+                    return finishFail(
+                        OpErrorCode.METADATA,
+                        "模块包中未找到 module.json 或 module.prop（请确认 ZIP 里直接含 module.prop 和 service.sh）"
+                    )
+                }
+            // 内容根：元数据在 module/ 子目录时以它为准，否则是压缩包顶层（可能是下钻到的那层）
+            val baseRoot = nestedRoot ?: tmp
 
             val id: String
             val contentRoot: File
@@ -1568,7 +1950,7 @@ object ModuleStore {
                     emit("!", "Invalid module id in module.json")
                     return finishFail(OpErrorCode.METADATA, "module.json 缺少合法 id")
                 }
-                contentRoot = if (metaFile.parentFile.name == "module") metaFile.parentFile else tmp
+                contentRoot = if (metaFile.parentFile.name == "module") metaFile.parentFile else baseRoot
             } else {
                 val prop = parseModuleProp(metaFile.readText())
                 id = prop["id"]?.trim().orEmpty()
@@ -1576,7 +1958,7 @@ object ModuleStore {
                     emit("!", "Invalid module id in module.prop")
                     return finishFail(OpErrorCode.METADATA, "module.prop 缺少合法 id")
                 }
-                contentRoot = if (metaFile.parentFile.name == "module") metaFile.parentFile else tmp
+                contentRoot = if (metaFile.parentFile.name == "module") metaFile.parentFile else baseRoot
             }
 
             // 3) 90af：模块落盘到内部自有目录（app File 拷贝，零特权——服务未运行也能安装）。
@@ -1650,15 +2032,28 @@ object ModuleStore {
                 DiagnosticLog.append("[模块安装] $id: 权限设置未完成（服务未运行/无权限），稍后执行时再尝试: ${chmodResult.takeLast(120)}")
             }
 
+            // 4.4) 镜像到 shell 可见的运行时目录。App 私有目录（/data/user/0/lin.core/）shell
+            //      进不去，customize.sh 在这里 cd 只会得到 Permission denied（实机现场：
+            //      `sh: cd: /data/user/0/lin.core/files/lin-modules/game_optimizer: Permission denied`），
+            //      于是模块装得上、customize.sh 一行没跑、service.sh 永远不会被部署。
+            emit("-", "Syncing to runtime dir (shell-visible)")
+            if (syncModuleToRuntime(ctx, id)) {
+                emit("-", "Runtime dir ready")
+            } else {
+                emit("!", "运行时同步失败：需要先在首页启动服务，模块才能执行")
+            }
+
             // 4.5) Magisk / KernelSU 模块：跑一遍包内的 customize.sh 完成运行时部署。
             // 这类模块既没有 module.json（Lin 原生），也没有 #on/#off 标记，安装逻辑全在
             // customize.sh 里：把 lib / modules / config 铺到 /data/local/tmp/<id>、保存配置
             // 快照、最后自己把 service.sh 后台拉起。不执行这一步，模块只是被摆进了列表，
             // 一个功能都不会生效（game_optimizer 就是这种形态）。
-            val customizer = File(target, "customize.sh")
-            if (customizer.isFile) {
+            // App 侧 File(target,"customize.sh") 能判断，但要跑就得在运行时副本里跑
+            // （MODPATH 必须指向 shell 可见目录），所以这里两边都看
+            val runDir = File(moduleRunPath(id))
+            if (File(target, "customize.sh").isFile && runDir.isDirectory) {
                 emit("-", "Running module installer (customize.sh)")
-                val inst = runMagiskInstaller(id, target)
+                val inst = runMagiskInstaller(id, runDir)
                 inst.lineSequence()
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && !it.startsWith("MAGISK_INSTALL_EXIT=") }
@@ -1668,11 +2063,51 @@ object ModuleStore {
                 }
             }
 
+            // 部署型模块：customize.sh 会把 service.sh 放到 /data/local/tmp/<id>。App 无法 stat
+            // 那个路径，所以在私有目录留一个标记，让列表知道「这个模块有常驻服务入口」，
+            // 开关才会显示；实际起停仍由 shell 现找。
+            val deployed = sh(
+                "for p in '" + moduleRunPath(id) + "/service.sh' '/data/local/tmp/$id/service.sh' " +
+                    "'" + moduleRunPath(id) + "/run.sh' '/data/local/tmp/$id/run.sh'; do " +
+                    "[ -f \"\$p\" ] && echo DEPLOYED; done"
+            )
+            if (deployed.contains("DEPLOYED")) {
+                runCatching { File(target, ".deployed_service").writeText("1") }
+            } else {
+                runCatching { File(target, ".deployed_service").delete() }
+            }
+
+            // 能力预告：装完直接把「能跑到哪一层」说明白，别让用户以为装了就该全生效。
+            if (!ShizukuManager.isRooted()) {
+                when (detectRootLevel(id, target)) {
+                    2 -> emit("⚠", "此模块的核心动作依赖 root（写 /sys、/dev/freezer、mount 等），" +
+                        "当前仅 shell 身份，这部分不会生效")
+                    1 -> emit("·", "此模块部分功能依赖 root，脚本内有 root 判断会自动跳过；" +
+                        "settings / cmd / appops 类功能正常")
+                }
+            }
+            // 运行环境预检：它原本依赖什么、这台机器上缺什么
+            val missing = missingCommands()
+            if (missing.isNotBlank()) {
+                emit("·", "环境检查：本机缺少 ${missing.trim()}（模块若依赖这些会自行降级）")
+            }
             emit("✓", "Module installed: $id ($fileName)")
             // 装完即启用。Magisk / KernelSU / AxManager 装完都是 enable 态，只有在管理界面
             // 手动关掉才变灰；这里之前不置位，卡片永远是「默认关闭」，用户还得再点一次开关，
             // 而这一下会顺带把服务重新拉一遍，看起来像「装完了还要手动启动」。
             setEnabled(ctx, id, true)
+            // 安装本身就是往模块目录写文件，定义文件 mtime 必然变化。这里如果不把
+            // stamp 同步到当前值，安装页一关、列表 reload 走到 checkModulesUpdated，
+            // 这个模块就会被判成「外部更新/重装」→ setEnabled(false) + stopModule，
+            // 表现为「刚装完开关是关的、服务刚起来又被杀掉」（历史反馈「模块安装后默认关闭」）。
+            // 安装是用户本人的主动行为，不是外部改动，直接把 stamp 抬到当前值即可。
+            runCatching {
+                val stamp = moduleDirStamp(ctx, id)
+                if (stamp.isNotBlank()) {
+                    ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putString(STAMP_PREFIX + id, stamp).apply()
+                }
+            }
             if (!File(target, "customize.sh").isFile) {
                 // Lin 原生脚本模块没有安装器帮忙起服务，这里补一次，让卡片装完即「运行中」；
                 // Magisk 形态的 customize.sh 自己已经拉起了服务，重复拉会撞单实例锁，跳过。

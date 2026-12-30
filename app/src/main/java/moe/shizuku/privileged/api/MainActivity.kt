@@ -544,6 +544,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 无障碍保护：保活服务不保证常驻（用户可能把守护全关），进 App 时顺手核一次，
+        // 让「打开 App 就能把无障碍找回来」成为兜底路径。IO 线程，不阻塞主线程。
+        if (Prefs.accessibilityGuard) {
+            Thread {
+                runCatching {
+                    moe.shizuku.privileged.api.core.AccessibilityGuard.ensure(applicationContext)
+                }
+            }.start()
+        }
         if (Prefs.hideRecents) {
             try {
                 val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager

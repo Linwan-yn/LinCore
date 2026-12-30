@@ -2,7 +2,7 @@
 
 基于 Shizuku 13.5.4 与 Sui 深度定制的授权管理工具。保留原版全部能力，另加无线调试自启、进程守护、模块 WebUI、内置更新等系统级功能，装好即用。
 
-`v1.1.9.3` · 包名 `lin.core` · Android 7.0+ · 无线调试 / ADB / Root
+`v1.1.9.4` · 包名 `lin.core` · Android 7.0+ · 无线调试 / ADB / Root
 
 ## 特性
 
@@ -19,7 +19,8 @@
 
 | 版本 | 日期 | 安装包 |
 | :--- | :--- | :---: |
-| **v1.1.9.3** 最新 | 2026-12-24 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.3/LinCore-1.1.9.3-20261224.apk) |
+| **v1.1.9.4** 最新 | 2026-12-30 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.4/LinCore-1.1.9.4-20261230.apk) |
+| v1.1.9.3 | 2026-12-24 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.3/LinCore-1.1.9.3-20261224.apk) |
 | v1.1.9.2 | 2026-12-23 | [APK](https://github.com/Linwan-yn/LinCore/releases/download/v1.1.9.2/LinCore-1.1.9.2-20261223.apk) |
 | v1.1.9.1 | 2026-12-20 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.9.1) |
 | v1.1.8 | 2026-12-17 | [APK](https://github.com/Linwan-yn/Lin-Shizuku/releases/tag/v1.1.8) |

@@ -76,6 +76,9 @@ private const val PAIR_PORT_WAIT_MS = 5_000L
 private const val MAX_PAIR_DISCOVERY_REBUILD = 2
 /** 连接失败自动重试上限：端口失效时每 2 秒打一次 TLS，超过即落失败态。 */
 private const val MAX_CONNECT_RETRY = 2
+/** fix42：就绪观测的轮询间隔与「连接 ADB 服务」放弃阈值（ticks × 800ms ≈ 60s）。 */
+private const val READY_WATCH_TICK_MS = 800L
+private const val CONNECT_GIVEUP_TICKS = 75
 
 enum class StepStatus { PENDING, RUNNING, COMPLETED, ERROR, WARNING }
 
@@ -141,7 +144,13 @@ class PairingViewModel(private val context: Context) : ViewModel() {
 
     /** 自动握手起步稳定窗口：给系统配对会话留出初始化时间，避免压在就绪前的窗口上。 */
     private companion object {
-        const val AUTO_PAIR_SETTLE_MS = 1_200L
+        // fix41：原 1_200ms 纯睡是「弹窗出现→开始输码 1~3 秒」里最大的一块固定开销。
+        // 稳定窗口只需覆盖「配对会话已在监听、但 ROM 尚未 accept」这一小段，且握手
+        // 失败已有端口类补试兜住，故降到 400ms；原本串行压在窗口里的
+        // 「起配对前台服务」「构造 AdbKey（首次含 RSA2048 生成）」改为并行进窗。
+        const val AUTO_PAIR_SETTLE_MS = 400L
+        /** fix41：自动源首次握手属端口类失败时的补试间隔。 */
+        const val AUTO_PAIR_FAST_RETRY_MS = 500L
     }
 
     private val _pairingNow = MutableStateFlow(false)
@@ -570,6 +579,9 @@ class PairingViewModel(private val context: Context) : ViewModel() {
             step("启动完成", Icons.Filled.Check, "等待完成")
         )
         _currentStepIndex.value = 0
+        // fix42：武装点从 startAdbSteps 上移到步骤初始化，覆盖「检测即直连」「配对后续跑」
+        // 「首页启动进页」全部入口；watcher 自身有 RUNNING 判据，不会在空页误收口。
+        armServiceReadyWatcher()
     }
 
     private fun updateStep(index: Int, status: StepStatus, description: String, needsUserAction: Boolean = false) {
@@ -653,6 +665,19 @@ class PairingViewModel(private val context: Context) : ViewModel() {
             // 90au：成功时清除历史错误——之前失败残留的 errorMessage 会阻断
             // PairingScreen「成功后自动返回首页」的判定（isCompleted && errorMessage==null）。
             _errorMessage.value = null
+            // fix43：成功终态必须同时收掉通知侧。
+            //
+            // 两种进入本函数的路径都可能是「页面已判定成功、但 AdbPairingService 里那条
+            // 影子握手还挂在 WORKING」：① 独立复核观测到服务端已就绪直接收口（握手协程
+            // 可能对同一端口再连而阻塞）；② watcher 收口。此时通知中心会一直停在
+            // 「正在配对…」，而页面早已全绿。总线补一次 SUCCESS（让 renderStageNotification
+            // 走结果态），再 stopAndCancel 把阶段通知撤掉。
+            runCatching {
+                PairingStatusBus.update(
+                    PairingStatus(PairingStage.SUCCESS, "配对成功", "Shizuku 服务已就绪")
+                )
+            }
+            runCatching { AdbPairingService.stopAndCancel(context) }
             // 90ba：服务就绪 → 广播通知首页状态卡立即刷新「正在运行中」（Binder
             // sticky 监听之外的双保险；无监听方时广播无害）
             runCatching {
@@ -1406,17 +1431,34 @@ class PairingViewModel(private val context: Context) : ViewModel() {
         _pairingNow.value = true
         _pairError.value = null
 
+        // fix41：自动源判定在入口处固化。旧写法在 delay 块里把 autoTriggered 置 false，
+        // 后面「握手发起：来源=」的埋点因此恒报「手动」，排障时看不出真实来源。
+        val isAuto = autoTriggered
+        autoTriggered = false
+        // fix41：ADB 密钥构造（KeyStore 载入，首次配对还含 RSA2048 生成 + 证书签名）
+        // 是握手前的同步重活，实测可占数百毫秒。让它与稳定窗口并行，不串在用户感知里。
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                AdbKey(
+                    PreferenceAdbKeyStore(context.getSharedPreferences("adb_key", Context.MODE_PRIVATE)),
+                    "LinCore"
+                )
+            }
+        }
+
         viewModelScope.launch {
             try {
-                // 自动触发：先留稳定窗口让系统配对会话完成初始化，避免握手压在弹窗
-                // 刚渲染、端口尚未就绪的窗口上被 ROM 判异常而收回弹窗；手动点击不延迟。
-                if (autoTriggered) {
-                    autoTriggered = false
+                // 自动触发：留一小段稳定窗口让配对会话完成 accept，避免握手压在弹窗刚渲染、
+                // 端口尚未就绪的窗口上被 ROM 判异常而收回弹窗；手动点击不延迟。
+                // 前台服务在本窗口内并行启动，不再额外串一段。
+                if (isAuto) {
                     _portStatus.value = "等待配对会话就绪…"
                     DiagnosticLog.append("[配对] 自动配对延迟 ${AUTO_PAIR_SETTLE_MS}ms 后握手，避开弹窗初始化窗口")
+                    ensurePairingService()
                     delay(AUTO_PAIR_SETTLE_MS)
+                } else {
+                    ensurePairingService()
                 }
-                ensurePairingService()
                 PairingStatusBus.update(
                     PairingStatus(PairingStage.CONNECTING, "正在发起配对", "正在连接配对服务端点")
                 )
@@ -1473,8 +1515,17 @@ class PairingViewModel(private val context: Context) : ViewModel() {
                 addOutputLine("正在连接配对服务端口 ${candidates.first()} ...")
                 // T3/#199 观测：握手发起时记录来源（自动/手动）、候选配对端口、连接端口就绪态、码长度，
                 // 便于真机复现「进行中被退回码框」时区分是否自动源抢前 / 连接端口未就绪。不改握手时序。
-                DiagnosticLog.append("[配对] 握手发起：来源=${if (autoTriggered) "自动" else "手动"}, 候选端口=$candidates, 连接端口=${latestMdnsConnectPort() ?: -1}, 码长度=${code.length}")
-                val result = pairWithPorts(code, candidates)
+                DiagnosticLog.append("[配对] 握手发起：来源=${if (isAuto) "自动" else "手动"}, 候选端口=$candidates, 连接端口=${latestMdnsConnectPort() ?: -1}, 码长度=${code.length}")
+                var result = pairWithPorts(code, candidates)
+                // fix41：稳定窗口从 1200ms 降到 400ms 后，「握手压早了」这一类失败由这里兜住——
+                // 仅自动源、且失败属端口类（retryOnNewPort，码未被服务端消费）才同候选再试一次。
+                // 码错（InvalidCode）不补试：码已失效，再发只会把真因埋掉。
+                if (result != null && isAuto && retryOnNewPort) {
+                    DiagnosticLog.append("[配对] 自动源首次握手未建立（$result），${AUTO_PAIR_FAST_RETRY_MS}ms 后同端口补试一次")
+                    addOutputLine("首次握手未建立，补试一次…")
+                    delay(AUTO_PAIR_FAST_RETRY_MS)
+                    result = pairWithPorts(code, candidates)
+                }
 
                 if (result == null) {
                     addOutputLine("配对成功")
@@ -1594,7 +1645,77 @@ class PairingViewModel(private val context: Context) : ViewModel() {
         }
     }
 
+    /**
+     * 独立就绪观测（fix40）。
+     *
+     * 步骤状态原来只由 adb 连接回调（handleConnectSuccess）推进。一旦回调丢了
+     * ——TCP 重试耗尽、端口轮换、adb 客户端提前退出——即使服务端其实已经起来了，
+     * 页面也会一直停在「连接 ADB 服务：正在连接 / 连接失败」，也就是用户看到的
+     * 「服务已启动，UI 还卡在连接 ADB 服务」。
+     *
+     * 这里挂一条与连接流程并行的轮询：只要 isRunningCompat() 为真就直接收口成成功，
+     * 谁先到算谁的。只在「已经发起连接」之后武装，避免用户一进配对页、因为上个服务
+     * 还活着被直接秒跳成功。
+     */
+    @Volatile private var readyWatchArmed = false
+
+    /**
+     * fix42 扩写：由「一次性的 180 秒轮询」改为「整个流程生命周期内常驻」的独立复核。
+     *
+     * 判据不再只看时间窗，而是看**页面本身的状态**：只要还有步骤处于 RUNNING，
+     * 就说明 UI 认为「有事在做」，此时服务端如果其实已经就绪，就以服务端为准收口。
+     * 步骤全是 PENDING（页面刚打开）时一律不动，避免秒跳成功。
+     *
+     * 两个方向都要有出口：
+     *  - 服务已就绪 → 立刻 setSuccess()，不让 UI 停在「正在连接...」；
+     *  - 服务确实没起来且「连接 ADB 服务」卡了 60 秒 → 落明确失败，
+     *    不再是永久转圈（用户至少能看到一句可操作的原因并重试）。
+     * 后者只在 binder 阶段尚未开始时生效，避免打断 waitForService 的合法等待。
+     */
+    private fun armServiceReadyWatcher() {
+        if (readyWatchArmed) return
+        readyWatchArmed = true
+        viewModelScope.launch(Dispatchers.IO) {
+            var runningTicks = 0
+            while (!_isCompleted.value) {
+                delay(READY_WATCH_TICK_MS)
+                if (_isCompleted.value) return@launch
+                val steps = _steps.value
+                if (steps.none { it.status == StepStatus.RUNNING }) {
+                    runningTicks = 0
+                    continue
+                }
+                runningTicks++
+                val ready = runCatching {
+                    moe.shizuku.privileged.api.core.ShizukuManager.isRunningCompat()
+                }.getOrDefault(false)
+                if (ready) {
+                    addOutputLine("检测到服务端已在运行，直接收口")
+                    DiagnosticLog.append("[配对] 独立复核：服务端已就绪，收口步骤（连接回调可能未返回）")
+                    setSuccess()
+                    return@launch
+                }
+                val connectStep = steps.firstOrNull { it.title == "连接 ADB 服务" }
+                val binderStep = steps.firstOrNull { it.title == "等待 Binder 响应" }
+                val binderStarted = binderStep != null &&
+                    (binderStep.status == StepStatus.RUNNING || binderStep.status == StepStatus.COMPLETED)
+                if (runningTicks >= CONNECT_GIVEUP_TICKS &&
+                    connectStep?.status == StepStatus.RUNNING && !binderStarted
+                ) {
+                    DiagnosticLog.append("[配对] 独立复核：连接 ADB 服务 ${CONNECT_GIVEUP_TICKS * READY_WATCH_TICK_MS / 1000}s 无进展且服务端未就绪，判失败")
+                    val idx = steps.indexOfFirst { it.title == "连接 ADB 服务" }
+                    setError(
+                        Exception("连接 ADB 服务超时：${CONNECT_GIVEUP_TICKS * READY_WATCH_TICK_MS / 1000} 秒内未建立连接，且服务端未运行。请确认系统「无线调试」仍处于开启状态后重试。"),
+                        if (idx >= 0) idx else 0
+                    )
+                    return@launch
+                }
+            }
+        }
+    }
+
     private fun startAdbSteps() {
+        armServiceReadyWatcher()
         stripPreflightSteps()
         val connectIndex = _steps.value.indexOfFirst { it.title == "连接 ADB 服务" }
         if (connectIndex >= 0) {
@@ -2019,6 +2140,9 @@ class PairingViewModel(private val context: Context) : ViewModel() {
         _errorMessage.value = null
         _isCompleted.value = false
         _currentStepIndex.value = 0
+        // fix42：就绪复核 job 在收口/判超时后会退出，重置流程时重新武装，
+        // 否则「重试 / 重新启动」这一轮不再有独立复核，又退回只靠回调推进。
+        readyWatchArmed = false
     }
 
     /** 服务已启动后重新执行完整启动流程（重新检测 → 连接 → 启动）。 */
